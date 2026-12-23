@@ -1,15 +1,61 @@
-# BloodbORM
+<div align="center">
 
-BloodbORM compares your Blood structs with a SQLite database and writes the migration between them.
-It is a small library and command line, like Drizzle Kit, for the [Blood](https://blood-lang.org) language.
+<img src="assets/bloodborm.svg" alt="BloodbORM: change the struct, get the migration" width="760">
 
-> **Pre-alpha.** Blood is pre-alpha, and so is this. It needs Blood 0.0.19. Make a backup before you migrate data that you need: see [Backups](#backups).
+**Schema migrations for [Blood](https://blood-lang.org), written in Blood. Even the SQLite engine is Blood.**
+
+[Quick start](#quick-start) · [Use it in your app](#use-it-in-your-app) · [Benchmark](bench/README.md) · [Limits](#limits)
+
+</div>
+
+> [!WARNING]
+> **This is an experiment.** Blood is early pre-alpha, and so is this. It needs Blood 0.0.19 and works with SQLite only: **no Postgres**. Make a [backup](#backups) before you migrate data that you need.
+
+Add a field:
+
+```rust
+@derive(sql.Table)
+@sql.Table(name: "users")
+pub struct User {
+    pub id: i64,
+    @sql.Table(unique: true) pub email: str,
+    pub bio: Option<str>,
+    pub age: Option<i64>, // new
+}
+```
+
+Get the migration:
+
+```console
+$ ./demo generate add_age
+Wrote migrations/0002_add_age.sql. Read it, then run migrate.
+
+$ cat migrations/0002_add_age.sql
+ALTER TABLE "users" ADD COLUMN "age" INTEGER;
+```
+
+- **It never writes `DROP` or `RENAME`.** A change that can lose data stops the plan and tells you what to do.
+- **SQLite decides, not a parser.** It builds your structs in a scratch database and compares what the engine reports.
+- **One small program.** No Node, no config file, no snapshot files. Your structs are compiled into it.
+- **Tested against real SQLite.** Before release, thousands of random schema changes gave the same result as `sqlite3`.
+
+The name says ORM, but today it does the migrations. Blood's `sql` package runs the queries.
+
+## Really fast
+
+<img src="assets/check.svg" alt="Time to check 100 tables, median: BloodbORM 16 ms, sqldef 29 ms, Atlas 81 ms, Alembic 519 ms, Prisma 7 727 ms, Drizzle Kit 745 ms" width="760">
+
+**45x faster than Drizzle Kit** at checking a schema of 100 tables, and 1.7x faster than sqldef, which is written in Go. Most of the gap to the Node and Python tools is their start time.
+
+It does not win everything: at applying 100 tables, sqldef is 3x faster and Atlas is 1.5x faster. [All the numbers and how to run them](bench/README.md).
 
 ## Quick start
 
-Try the example app from this folder (`demo.blood`: a `users` table and a `posts` table):
+[Install Blood](https://github.com/anomalyco/blood#get-started), then try the example app (`demo.blood`: a `users` table and a `posts` table):
 
 ```sh
+git clone https://github.com/pabloprx/bloodborm && cd bloodborm
+blood pkg fetch
 blood build bloodborm.demo.main -o ./demo
 ./demo plan                 # show the SQL
 ./demo generate first       # write migrations/0001_first.sql
@@ -21,7 +67,7 @@ Now add a field to `User` in `demo.blood`, for example `pub age: Option<i64>,`. 
 
 ## Use it in your app
 
-BloodbORM is not published. Put its folder next to your app in a workspace. In `bloodborm/package.blood`, remove the `toolchain` line and the `grants` block: they go in `workspace.blood`.
+BloodbORM is not in a package registry. Clone it next to your app in a workspace. In `bloodborm/package.blood`, remove the `toolchain` line and the `grants` block: they go in `workspace.blood`.
 
 `workspace.blood`:
 
@@ -165,3 +211,7 @@ If a `STRICT` table has a comment with `)` after its options, `plan` does not se
 - All commands open an existing database for writing and set it to WAL mode, also `plan` and `check`.
 - Do not run two `migrate` or two `generate` commands at the same time. Two `generate` commands can write files with the same number, and then `migrate` refuses them.
 - Do not edit a migration after you apply it. `migrate` stops if a file changed.
+
+## License
+
+[MIT](LICENSE). This is a community project. It is not part of Blood and its authors did not review it. The look is a tribute to [blood-lang.org](https://blood-lang.org).
