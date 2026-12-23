@@ -146,6 +146,10 @@ To make such a change, write the SQL yourself in the next file, for example `mig
 
 `migrate` runs with foreign keys off. So you can copy a table, drop the old one and rename the copy, and `ON DELETE CASCADE` does not delete the rows of other tables. This also means that a `DELETE` in a migration does not cascade. After each file, `migrate` stops with an error if more rows than before point to rows that do not exist. That file is already applied: correct the rows in a new migration.
 
+Do not rename the old table first. SQLite then changes the foreign keys of other tables to the old name, and they break when you drop it.
+
+If a `STRICT` table has a comment with `)` after its options, `plan` does not see that it is `STRICT`. A column type that `STRICT` refuses then fails in `migrate`, and that file is rolled back.
+
 ## Backups
 
 `migrate` moves all changes into the database file before it exits. If another program uses the database, some changes can stay in `app.db-wal`. The safe way to make a backup is `sqlite3 app.db ".backup backup.db"`. If you copy files, stop the other programs and copy `app.db` and `app.db-wal` together.
