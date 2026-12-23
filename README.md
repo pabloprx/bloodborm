@@ -11,7 +11,7 @@
 </div>
 
 > [!WARNING]
-> **This is an experiment.** Blood is early pre-alpha, and so is this. It needs Blood 0.0.19 and works with SQLite only: **no Postgres**. Make a [backup](#backups) before you migrate data that you need.
+> **This is an experiment.** Blood is early pre-alpha, and so is this. It needs Blood 0.0.20 and works with SQLite only: **no Postgres**. Make a [backup](#backups) before you migrate data that you need.
 
 Your tables are structs:
 
@@ -59,6 +59,8 @@ blood build bloodborm.demo.main -o ./demo
 
 The benchmark uses `--release`. That build is faster to run and slower to make.
 
+Blood changes fast. If a newer version refuses this project, put `BLOOD_TOOLCHAIN=0.0.20` before the `blood` commands.
+
 Now add a field to `User` in `demo.blood`, for example `pub age: Option<i64>,`. Build again, then run `generate add_age` and `migrate`. Your rows stay.
 
 ## Use it in your app
@@ -69,7 +71,7 @@ bloodbORM is not in a package registry. Clone it next to your app in a workspace
 
 ```blood
 Workspace {
-    toolchain: "0.0.19"
+    toolchain: "0.0.20"
     members: ["app", "bloodborm"]
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
@@ -120,7 +122,7 @@ blood build app.main -o ./app-db
 
 ### If your app already has a `main`
 
-Blood 0.0.19 refuses to build a second `main` that uses `sql.sqlite` in the same package (`unsupported generics`). Put the command line in its own package. In `app/main.blood`, keep your `main` and add a public list of the tables:
+Blood 0.0.20 refuses to build a second `main` that uses `sql.sqlite` in the same package (`unsupported generics`). Put the command line in its own package. In `app/main.blood`, keep your `main` and add a public list of the tables:
 
 ```blood
 pub fn tables() -> Vec<bloodborm.TableSpec> { [bloodborm.table<User>()] }
@@ -203,8 +205,8 @@ If a `STRICT` table has a comment with `)` after its options, `plan` does not se
 - SQLite only. No relations, foreign keys or CHECK rules.
 - A `sql_type` or `default_expr` with `COLLATE`, `REFERENCES` or `CHECK` is a problem, because bloodbORM cannot compare it. If you need one of these, write it in a migration by hand. bloodbORM does not report these rules when only the database has them.
 - It ignores tables with no struct, normal indexes, and unique indexes that are partial or have more than one column. It also does not report triggers, views, `AUTOINCREMENT`, `WITHOUT ROWID` or `STRICT`.
-- The engine is `bsqlite`, which is written in Blood. It does not accept all SQLite SQL. For example, version 0.0.19 refuses `DEFAULT (1+1)`.
-- `bsqlite` 0.0.19 cannot open a database after `ANALYZE` or `PRAGMA optimize`, or with `auto_vacuum`. To correct this, use the `sqlite3` tool: `DROP TABLE sqlite_stat1;`, or `PRAGMA auto_vacuum=0; VACUUM;`.
+- The engine is `bsqlite`, which is written in Blood. It does not accept all SQLite SQL. For example, version 0.0.20 refuses `DEFAULT (1+1)`.
+- `bsqlite` 0.0.20 cannot open a database after `ANALYZE` or `PRAGMA optimize`, or with `auto_vacuum`. To correct this, use the `sqlite3` tool: `DROP TABLE sqlite_stat1;`, or `PRAGMA auto_vacuum=0; VACUUM;`.
 - The database cannot be a symlink, a read-only file or a UTF-16 database.
 - All commands open an existing database for writing and set it to WAL mode, also `plan` and `check`.
 - Do not run two `migrate` or two `generate` commands at the same time. Two `generate` commands can write files with the same number, and then `migrate` refuses them.

@@ -97,7 +97,7 @@ priv fn read_columns(table: str) -> Vec<Column> needs { sql.Db } fails { sql.Err
 }
 
 /// The columns SQLite makes from the struct, read from a scratch database.
-priv fn wanted_columns(spec: TableSpec) -> Vec<Column> fails { sql.Error } {
+priv fn wanted_columns(spec: TableSpec) -> Vec<Column> needs { std.sys.Clock } fails { sql.Error } {
     provide { sql.sqlite.Memory } {
         sql.exec_script(spec.create_sql)?
         read_columns(spec.name)?
@@ -140,7 +140,7 @@ priv fn has_definition(spec: TableSpec, c: Column) -> bool {
 priv fn squeeze(s: str) -> str { lower(s.replace(" ", "")) }
 
 /// Asks SQLite, in a scratch table with one row, if ADD COLUMN accepts `definition`.
-priv fn can_add(definition: str, strict: bool) -> bool fails { sql.Error } {
+priv fn can_add(definition: str, strict: bool) -> bool needs { std.sys.Clock } fails { sql.Error } {
     let options = if strict { " STRICT" } else { "" }
     try {
         provide { sql.sqlite.Memory } {
@@ -233,7 +233,7 @@ priv fn compare_column(at: str, want: Column, have: Column, mut problems: Vec<st
 }
 
 /// Plans ADD COLUMN for `want`. `taken` holds the lowercase names already used in the database.
-priv fn add_column(table: str, strict: bool, want: Column, mut taken: Set<str>, mut p: Plan) fails { sql.Error } {
+priv fn add_column(table: str, strict: bool, want: Column, mut taken: Set<str>, mut p: Plan) needs { std.sys.Clock } fails { sql.Error } {
     let row = want.row.clone()
     let at = "${table}.${row.name}"
     let unique = want.unique.is_some()
@@ -275,7 +275,7 @@ priv fn add_column(table: str, strict: bool, want: Column, mut taken: Set<str>, 
 priv fn is_reserved(key: str) -> bool { key == "schema_migrations" || key.starts_with("sqlite_") }
 
 /// Compares `specs` with the open database. It changes nothing in that database.
-pub fn plan(specs: [TableSpec]) -> Plan needs { sql.Db } fails { sql.Error } {
+pub fn plan(specs: [TableSpec]) -> Plan needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let p = Plan { statements: [], problems: [], notes: [] }
     let objects = sql.query_as<Object>("SELECT type, name, sql FROM sqlite_master WHERE type <> 'trigger' ORDER BY name", [])?
     let taken: Set<str> = Set.new()

@@ -89,7 +89,7 @@ fn run_plan(p: bloodborm.Plan) needs { sql.Db } fails { sql.Error } {
 }
 
 /// Plans `T` against a database made by `setup`.
-fn against<T: sql.Table>(setup: str) -> bloodborm.Plan fails { sql.Error } {
+fn against<T: sql.Table>(setup: str) -> bloodborm.Plan needs { std.sys.Clock } fails { sql.Error } {
     provide { sql.sqlite.Memory } {
         sql.exec_script(setup)?
         bloodborm.plan(one<T>())?
@@ -106,7 +106,7 @@ fn blocked(p: bloodborm.Plan, text: str) -> bool {
 const USERS: str = "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
 
 test "a new table is created, then the plan is empty" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         let specs = bloodborm.demo.tables()
         let first = bloodborm.plan(specs)?
         assert first.problems.is_empty()
@@ -120,7 +120,7 @@ test "a new table is created, then the plan is empty" {
 }
 
 test "new columns keep the rows, then the plan is empty" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         run_plan(bloodborm.plan(one<V1>())?)?
         sql.exec_script("INSERT INTO users(id, name) VALUES (1, 'ana'), (2, 'bob')")?
         let p = bloodborm.plan(one<V2>())?
@@ -149,60 +149,72 @@ test "new columns keep the rows, then the plan is empty" {
 }
 
 test "names and types compare without case" {
-    assert against<V1>("CREATE TABLE Users (ID integer primary key, Name text not null)")?.is_clean()
-    let p = against<V2>("CREATE TABLE Users (ID integer primary key, Name text not null)")?
-    assert p.problems.is_empty()
-    assert p.statements[0] == "ALTER TABLE \"Users\" ADD COLUMN \"bio\" TEXT"
+    provide { std.sys.Clock.Live } {
+        assert against<V1>("CREATE TABLE Users (ID integer primary key, Name text not null)")?.is_clean()
+        let p = against<V2>("CREATE TABLE Users (ID integer primary key, Name text not null)")?
+        assert p.problems.is_empty()
+        assert p.statements[0] == "ALTER TABLE \"Users\" ADD COLUMN \"bio\" TEXT"
+    }
 }
 
 test "a table with no struct is only a note" {
-    let p = against<V1>("${USERS}; CREATE TABLE old (x); CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")?
-    assert p.is_clean()
-    assert p.notes.len() == 1
-    assert p.notes[0].starts_with("old:")
+    provide { std.sys.Clock.Live } {
+        let p = against<V1>("${USERS}; CREATE TABLE old (x); CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")?
+        assert p.is_clean()
+        assert p.notes.len() == 1
+        assert p.notes[0].starts_with("old:")
+    }
 }
 
 test "new columns that are not safe are blocked" {
-    assert blocked(against<NoDefault>(USERS)?, "users.age: a new NOT NULL column")
-    assert blocked(against<NotNullUnique>(USERS)?, "users.email: a new NOT NULL UNIQUE column")
-    assert blocked(against<DefaultUnique>(USERS)?, "users.email: a new UNIQUE column with a default")
-    // Rows can share NULL in a UNIQUE column.
-    assert against<NullUnique>(USERS)?.problems.is_empty()
-    assert blocked(against<TimeDefault>(USERS)?, "the default CURRENT_TIMESTAMP")
-    assert blocked(against<V1>("CREATE TABLE users (name TEXT NOT NULL)")?, "users.id: SQLite cannot add a primary key")
+    provide { std.sys.Clock.Live } {
+        assert blocked(against<NoDefault>(USERS)?, "users.age: a new NOT NULL column")
+        assert blocked(against<NotNullUnique>(USERS)?, "users.email: a new NOT NULL UNIQUE column")
+        assert blocked(against<DefaultUnique>(USERS)?, "users.email: a new UNIQUE column with a default")
+        // Rows can share NULL in a UNIQUE column.
+        assert against<NullUnique>(USERS)?.problems.is_empty()
+        assert blocked(against<TimeDefault>(USERS)?, "the default CURRENT_TIMESTAMP")
+        assert blocked(against<V1>("CREATE TABLE users (name TEXT NOT NULL)")?, "users.id: SQLite cannot add a primary key")
+    }
 }
 
 test "changed columns are blocked" {
-    assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name BLOB NOT NULL)")?, "users.name: the type")
-    assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?, "users.name: the NULL rule")
-    assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'x')")?, "users.name: the default")
-    assert blocked(against<V1>("CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL)")?, "users.id: the primary key")
-    assert blocked(against<V1>("CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (id, name))")?, "users.name: the primary key")
-    let swapped = against<V1>("CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (name, id))")?
-    assert swapped.problems.len() == 2
-    assert swapped.problems[0].contains("Database: column 2 of a key with more than one column. Struct: yes.")
-    assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")?, "users.name: the UNIQUE rule")
-    assert blocked(against<V1>("${USERS}; CREATE UNIQUE INDEX n ON users (name)")?, "users.name: the UNIQUE rule")
-    assert blocked(against<NotNullUnique>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL)")?, "users.email: the UNIQUE rule")
-    assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT AS ('a'))")?, "users.name: this is a generated column")
+    provide { std.sys.Clock.Live } {
+        assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name BLOB NOT NULL)")?, "users.name: the type")
+        assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?, "users.name: the NULL rule")
+        assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'x')")?, "users.name: the default")
+        assert blocked(against<V1>("CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL)")?, "users.id: the primary key")
+        assert blocked(against<V1>("CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (id, name))")?, "users.name: the primary key")
+        let swapped = against<V1>("CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (name, id))")?
+        assert swapped.problems.len() == 2
+        assert swapped.problems[0].contains("Database: column 2 of a key with more than one column. Struct: yes.")
+        assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")?, "users.name: the UNIQUE rule")
+        assert blocked(against<V1>("${USERS}; CREATE UNIQUE INDEX n ON users (name)")?, "users.name: the UNIQUE rule")
+        assert blocked(against<NotNullUnique>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL)")?, "users.email: the UNIQUE rule")
+        assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT AS ('a'))")?, "users.name: this is a generated column")
+    }
 }
 
 test "partial and multi-column unique indexes are not UNIQUE" {
-    assert against<V1>("${USERS}; CREATE UNIQUE INDEX a ON users (name) WHERE id > 5; CREATE UNIQUE INDEX b ON users (name, id); CREATE INDEX c ON users (name)")?.is_clean()
+    provide { std.sys.Clock.Live } {
+        assert against<V1>("${USERS}; CREATE UNIQUE INDEX a ON users (name) WHERE id > 5; CREATE UNIQUE INDEX b ON users (name, id); CREATE INDEX c ON users (name)")?.is_clean()
+    }
 }
 
 test "sql_type rules that SQLite does not report are blocked" {
-    for setup in [USERS, "SELECT 1"] {
-        let p = against<Hidden>(setup)?
-        assert p.statements.is_empty()
-        assert p.problems.len() == 3
-        for x in p.problems { assert x.contains("BloodbORM cannot compare that") }
+    provide { std.sys.Clock.Live } {
+        for setup in [USERS, "SELECT 1"] {
+            let p = against<Hidden>(setup)?
+            assert p.statements.is_empty()
+            assert p.problems.len() == 3
+            for x in p.problems { assert x.contains("BloodbORM cannot compare that") }
+        }
     }
 }
 
 test "types and defaults of every form can be added and created" {
     for setup in [USERS, "SELECT 1"] {
-        provide { sql.sqlite.Memory } {
+        provide { std.sys.Clock.Live, sql.sqlite.Memory } {
             sql.exec_script(setup)?
             let p = bloodborm.plan(one<Defaults>())?
             assert p.problems.is_empty()
@@ -213,7 +225,7 @@ test "types and defaults of every form can be added and created" {
 }
 
 test "a UNIQUE primary key and a lowercase type are accepted" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         let p = bloodborm.plan(one<TextKey>())?
         assert p.problems == []
         run_plan(p)?
@@ -222,48 +234,60 @@ test "a UNIQUE primary key and a lowercase type are accepted" {
 }
 
 test "types and defaults with the same meaning are equal" {
-    assert against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT NULL)")?.is_clean()
-    assert against<TimeDefault>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, at TEXT NOT NULL DEFAULT current_timestamp)")?.is_clean()
-    let p = against<Defaults>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, code varchar( 20 ))")?
-    assert p.problems.is_empty()
-    assert p.statements.len() == 5
-    // The case of a text value has a meaning.
-    assert blocked(against<DefaultUnique>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE DEFAULT 'X')")?, "users.email: the default")
+    provide { std.sys.Clock.Live } {
+        assert against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT NULL)")?.is_clean()
+        assert against<TimeDefault>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, at TEXT NOT NULL DEFAULT current_timestamp)")?.is_clean()
+        let p = against<Defaults>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, code varchar( 20 ))")?
+        assert p.problems.is_empty()
+        assert p.statements.len() == 5
+        // The case of a text value has a meaning.
+        assert blocked(against<DefaultUnique>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE DEFAULT 'X')")?, "users.email: the default")
+    }
 }
 
 test "a UNIQUE index with another collation is different" {
-    assert against<UniqueName>("${USERS}; CREATE UNIQUE INDEX a ON users (name)")?.is_clean()
-    assert blocked(against<UniqueName>("${USERS}; CREATE UNIQUE INDEX a ON users (name COLLATE NOCASE)")?, "Database: UNIQUE COLLATE NOCASE. Struct: UNIQUE.")
+    provide { std.sys.Clock.Live } {
+        assert against<UniqueName>("${USERS}; CREATE UNIQUE INDEX a ON users (name)")?.is_clean()
+        assert blocked(against<UniqueName>("${USERS}; CREATE UNIQUE INDEX a ON users (name COLLATE NOCASE)")?, "Database: UNIQUE COLLATE NOCASE. Struct: UNIQUE.")
+    }
 }
 
 test "an INTEGER PRIMARY KEY that is not the rowid can be NULL" {
-    assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY DESC, name TEXT NOT NULL)")?, "users.id: the NULL rule")
-    assert against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID")?.is_clean()
+    provide { std.sys.Clock.Live } {
+        assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY DESC, name TEXT NOT NULL)")?, "users.id: the NULL rule")
+        assert against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID")?.is_clean()
+    }
 }
 
 test "new columns follow the rules of a STRICT table" {
-    assert blocked(against<TextNumber>("$USERS STRICT")?, "The table is STRICT")
-    assert against<TextNumber>(USERS)?.problems.is_empty()
-    assert against<V2>("$USERS STRICT")?.problems.is_empty()
+    provide { std.sys.Clock.Live } {
+        assert blocked(against<TextNumber>("$USERS STRICT")?, "The table is STRICT")
+        assert against<TextNumber>(USERS)?.problems.is_empty()
+        assert against<V2>("$USERS STRICT")?.problems.is_empty()
+    }
 }
 
 test "one problem blocks all the SQL, and a possible rename is a problem" {
-    assert blocked(against<Renamed>(USERS)?, "users.name: this column is in the database but not in the struct")
+    provide { std.sys.Clock.Live } {
+        assert blocked(against<Renamed>(USERS)?, "users.name: this column is in the database but not in the struct")
+    }
 }
 
 test "name conflicts are blocked" {
-    assert blocked(against<V1>("CREATE VIEW users AS SELECT 1 AS id")?, "has a view with this name")
-    assert blocked(against<Reserved>("SELECT 1")?, "reserved")
-    assert blocked(against<V2>("${USERS}; CREATE TABLE users_email_unique (x)")?, "index name users_email_unique is already used")
-    assert blocked(against<BadDefault>("SELECT 1")?, "refuses this struct")
-    provide { sql.sqlite.Memory } {
-        let twice = [bloodborm.table<V1>(), bloodborm.table<V2>()]
-        assert blocked(bloodborm.plan(twice)?, "two structs use this table name")
+    provide { std.sys.Clock.Live } {
+        assert blocked(against<V1>("CREATE VIEW users AS SELECT 1 AS id")?, "has a view with this name")
+        assert blocked(against<Reserved>("SELECT 1")?, "reserved")
+        assert blocked(against<V2>("${USERS}; CREATE TABLE users_email_unique (x)")?, "index name users_email_unique is already used")
+        assert blocked(against<BadDefault>("SELECT 1")?, "refuses this struct")
+        provide { sql.sqlite.Memory } {
+            let twice = [bloodborm.table<V1>(), bloodborm.table<V2>()]
+            assert blocked(bloodborm.plan(twice)?, "two structs use this table name")
+        }
     }
 }
 
 /// Runs the command line on `db` in `dir`. Returns the exit status.
-fn cli_in(dir: str, specs: [bloodborm.TableSpec], words: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+fn cli_in(dir: str, specs: [bloodborm.TableSpec], words: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let argv: Vec<str> = ["--db", std.path.join(dir, "t.db"), "--dir", std.path.join(dir, "m")]
     for w in words.split(" ") { argv.push(w.clone()) }
     bloodborm.run(specs, argv)
@@ -277,7 +301,7 @@ fn heard(text: str) -> bool needs { std.sys.Stdio.CaptureControl } fails { std.M
 }
 
 test "the command line plans, generates, migrates and checks" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let t = std.r#test.TempDir.with_prefix("bloodborm")?
         defer std.r#test.TempDir.close(move t)?
         let dir = t.path().clone()
@@ -322,7 +346,7 @@ test "the command line plans, generates, migrates and checks" {
 }
 
 test "a migration that fails leaves nothing behind" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let t = std.r#test.TempDir.with_prefix("bloodborm")?
         defer std.r#test.TempDir.close(move t)?
         let dir = t.path().clone()
@@ -341,7 +365,7 @@ test "a migration that fails leaves nothing behind" {
 }
 
 test "migration files that are wrong are refused" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let t = std.r#test.TempDir.with_prefix("bloodborm")?
         defer std.r#test.TempDir.close(move t)?
         let dir = t.path().clone()
@@ -363,7 +387,7 @@ test "migration files that are wrong are refused" {
 }
 
 test "wrong command lines and files that are not a database" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let t = std.r#test.TempDir.with_prefix("bloodborm")?
         defer std.r#test.TempDir.close(move t)?
         let dir = t.path().clone()
@@ -379,12 +403,12 @@ test "wrong command lines and files that are not a database" {
 }
 
 /// Runs `setup` on the database in `dir`.
-fn on_db(dir: str, setup: str) needs { std.sys.Fs } fails { sql.Error } {
+fn on_db(dir: str, setup: str) needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     provide { sql.sqlite.Open(std.path.join(dir, "t.db"), .{}) } { sql.exec_script(setup)? }
 }
 
 test "migrate names the file that failed or changed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let t = std.r#test.TempDir.with_prefix("bloodborm")?
         defer std.r#test.TempDir.close(move t)?
         let dir = t.path().clone()
@@ -413,7 +437,7 @@ test "migrate names the file that failed or changed" {
 const LINKED: str = "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE posts (u INTEGER REFERENCES users(id) ON DELETE CASCADE);"
 
 test "DROP TABLE in a rebuild keeps the rows of other tables" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let t = std.r#test.TempDir.with_prefix("bloodborm")?
         defer std.r#test.TempDir.close(move t)?
         let dir = t.path().clone()
@@ -428,7 +452,7 @@ test "DROP TABLE in a rebuild keeps the rows of other tables" {
 }
 
 test "rows that lose their parent are reported, also after a file that corrects others" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let t = std.r#test.TempDir.with_prefix("bloodborm")?
         defer std.r#test.TempDir.close(move t)?
         let dir = t.path().clone()
@@ -443,7 +467,7 @@ test "rows that lose their parent are reported, also after a file that corrects 
 }
 
 test "a foreign key that SQLite cannot check is only a note" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let t = std.r#test.TempDir.with_prefix("bloodborm")?
         defer std.r#test.TempDir.close(move t)?
         let dir = t.path().clone()
@@ -459,7 +483,7 @@ test "a foreign key that SQLite cannot check is only a note" {
 }
 
 test "check fails while a migration is waiting, and a lost file is only a note" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let t = std.r#test.TempDir.with_prefix("bloodborm")?
         defer std.r#test.TempDir.close(move t)?
         let dir = t.path().clone()
@@ -482,7 +506,7 @@ test "check fails while a migration is waiting, and a lost file is only a note" 
 }
 
 test "schema_migrations: other formats, other case and the last number" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let t = std.r#test.TempDir.with_prefix("bloodborm")?
         defer std.r#test.TempDir.close(move t)?
         let dir = t.path().clone()

@@ -132,13 +132,13 @@ priv struct State {
     priv waiting: Vec<sql.Migration>,
 }
 
-priv fn read_open(files: Vec<sql.Migration>, specs: [TableSpec]) -> State needs { sql.Db } fails { sql.Error, Stop } {
+priv fn read_open(files: Vec<sql.Migration>, specs: [TableSpec]) -> State needs { sql.Db, std.sys.Clock } fails { sql.Error, Stop } {
     let applied = applied_versions()?
     State { plan: plan(specs)?, applied, waiting: pending(files, applied) }
 }
 
 /// Reads the files and the database. A missing database counts as empty and is not created.
-priv fn read_state(args: Args, specs: [TableSpec]) -> State needs { std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
+priv fn read_state(args: Args, specs: [TableSpec]) -> State needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
     let files = read_migrations(args.dir)?
     let state = if std.sys.Fs.exists(args.db)? {
         provide { sql.sqlite.Open(args.db, .{}) } { read_open(files, specs)? }
@@ -169,7 +169,7 @@ priv fn is_migration_name(name: str) -> bool {
     !name.is_empty()
 }
 
-priv fn generate(args: Args, name: str, specs: [TableSpec]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
+priv fn generate(args: Args, name: str, specs: [TableSpec]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
     if !is_migration_name(name) {
         std.sys.Stdio.eprintln("error: the migration name can only have a-z, 0-9 and _")
         return 2
@@ -293,7 +293,7 @@ priv fn database_error(db: str, e: sql.Error) -> Stop {
     Stop { message: "$db: the database $why" }
 }
 
-priv fn dispatch(args: Args, specs: [TableSpec]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
+priv fn dispatch(args: Args, specs: [TableSpec]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
     if args.db.is_empty() || args.dir.is_empty() { fail Stop { message: "--db and --dir must not be empty" } }
     match args.action {
         .Plan => {
@@ -330,7 +330,7 @@ priv fn dispatch(args: Args, specs: [TableSpec]) -> u8 needs { std.sys.Fs, std.s
 
 /// Runs one command line and returns the exit status: 0 for success, 1 for a failure or a
 /// difference, 2 for a wrong command line.
-pub fn run(specs: [TableSpec], argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run(specs: [TableSpec], argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let args = try { cli.parse<Args>(argv)? } catch {
         u => { return cli.report(move u) },
     }

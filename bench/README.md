@@ -5,7 +5,7 @@ Each tool gets the same schema: 10 or 100 tables with 8 columns, no rows. The co
 - **check**: compare a SQLite database that is up to date with the schema in code. The answer must be "no changes".
 - **migrate**: apply one file with all the `CREATE TABLE` statements to a new database. sqldef and `sqlite3` keep no migration history, so they do less work here.
 
-Median time in ms, 40 runs each, 2026-12-23:
+Median time in ms, 40 runs each, 2026-12-23, with Blood 0.0.19:
 
 | check | 10 tables | 100 tables |
 |---|--:|--:|
@@ -46,7 +46,7 @@ Profile of `migrate` with 100 tables (`blood build --release --symbols`, then `p
 
 ## Run it
 
-Linux x86-64 with Blood 0.0.19, Node, Python and `sqlite3`:
+Linux x86-64 with Blood 0.0.20, Node, Python and `sqlite3`:
 
 ```sh
 bench/install.sh /tmp/bench/s100 100   # installs the tools in /tmp/bench/tools
