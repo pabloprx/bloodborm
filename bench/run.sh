@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: bench/run.sh DIR   DIR comes from setup.py, and each tool has made its migration in it.
+# Linux, bash 4 or newer. usage: bench/run.sh DIR   DIR comes from setup.py, and each tool has made its migration in it.
 # First shows that every command does its job. Then measures them one at a time.
 set -euo pipefail
 cd "$1"; here=$PWD; export NO_COLOR=1 CI=1

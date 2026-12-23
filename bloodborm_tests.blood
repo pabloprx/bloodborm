@@ -29,6 +29,10 @@ pub struct DefaultUnique { pub id: i64, pub name: str, @sql.Table(unique: true, 
 
 @derive(sql.Table)
 @sql.Table(name: "users")
+pub struct NullUnique { pub id: i64, pub name: str, @sql.Table(unique: true, default_expr: "NULL") pub email: Option<str> }
+
+@derive(sql.Table)
+@sql.Table(name: "users")
 pub struct TimeDefault { pub id: i64, pub name: str, @sql.Table(default_expr: "CURRENT_TIMESTAMP") pub at: str }
 
 @derive(sql.Table)
@@ -69,6 +73,10 @@ pub struct TextNumber { pub id: i64, pub name: str, @sql.Table(default_expr: "'a
 @derive(sql.Table)
 @sql.Table(name: "users")
 pub struct UniqueName { pub id: i64, @sql.Table(unique: true) pub name: str }
+
+@derive(sql.Table)
+@sql.Table(name: "users")
+pub struct TextKey { @sql.Table(unique: true) pub id: str, @sql.Table(sql_type: "text") pub name: str }
 
 @derive(sql.Table, Copy)
 @sql.Table(name: "schema_migrations")
@@ -158,6 +166,8 @@ test "new columns that are not safe are blocked" {
     assert blocked(against<NoDefault>(USERS)?, "users.age: a new NOT NULL column")
     assert blocked(against<NotNullUnique>(USERS)?, "users.email: a new NOT NULL UNIQUE column")
     assert blocked(against<DefaultUnique>(USERS)?, "users.email: a new UNIQUE column with a default")
+    // Rows can share NULL in a UNIQUE column.
+    assert against<NullUnique>(USERS)?.problems.is_empty()
     assert blocked(against<TimeDefault>(USERS)?, "the default CURRENT_TIMESTAMP")
     assert blocked(against<V1>("CREATE TABLE users (name TEXT NOT NULL)")?, "users.id: SQLite cannot add a primary key")
 }
@@ -168,6 +178,9 @@ test "changed columns are blocked" {
     assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'x')")?, "users.name: the default")
     assert blocked(against<V1>("CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL)")?, "users.id: the primary key")
     assert blocked(against<V1>("CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (id, name))")?, "users.name: the primary key")
+    let swapped = against<V1>("CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (name, id))")?
+    assert swapped.problems.len() == 2
+    assert swapped.problems[0].contains("Database: column 2 of a key with more than one column. Struct: yes.")
     assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")?, "users.name: the UNIQUE rule")
     assert blocked(against<V1>("${USERS}; CREATE UNIQUE INDEX n ON users (name)")?, "users.name: the UNIQUE rule")
     assert blocked(against<NotNullUnique>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL)")?, "users.email: the UNIQUE rule")
@@ -196,6 +209,15 @@ test "types and defaults of every form can be added and created" {
             run_plan(p)?
             assert bloodborm.plan(one<Defaults>())?.is_clean()
         }
+    }
+}
+
+test "a UNIQUE primary key and a lowercase type are accepted" {
+    provide { sql.sqlite.Memory } {
+        let p = bloodborm.plan(one<TextKey>())?
+        assert p.problems == []
+        run_plan(p)?
+        assert bloodborm.plan(one<TextKey>())?.is_clean()
     }
 }
 
@@ -296,33 +318,59 @@ test "the command line plans, generates, migrates and checks" {
         assert cli_in(dir, one<V2>(), "generate more") == 0
         assert cli_in(dir, one<V2>(), "migrate") == 0
         assert cli_in(dir, one<V2>(), "check") == 0
+    }
+}
+
+test "a migration that fails leaves nothing behind" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("bloodborm")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        let m = std.path.join(dir, "m")
+        assert cli_in(dir, one<V1>(), "generate first") == 0
+        assert cli_in(dir, one<V1>(), "migrate") == 0
         let _ = heard("")?
 
-        // A migration that fails leaves nothing behind.
-        std.sys.write_text(std.path.join(m, "0003_bad.sql"), "CREATE TABLE half (x); INSERT INTO nope VALUES (1);")?
-        assert cli_in(dir, one<V2>(), "migrate") == 1
-        assert heard("0003_bad.sql failed and was rolled back")?
-        assert cli_in(dir, one<V2>(), "plan") == 0
+        std.sys.write_text(std.path.join(m, "0002_bad.sql"), "CREATE TABLE half (x); INSERT INTO nope VALUES (1);")?
+        assert cli_in(dir, one<V1>(), "migrate") == 1
+        assert heard("0002_bad.sql failed and was rolled back")?
+        assert cli_in(dir, one<V1>(), "plan") == 0
         assert !heard("half")?
-        std.sys.Fs.remove(std.path.join(m, "0003_bad.sql"))?
+        std.sys.Fs.remove(std.path.join(m, "0002_bad.sql"))?
+    }
+}
 
-        // Files that are wrong.
+test "migration files that are wrong are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("bloodborm")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        let m = std.path.join(dir, "m")
+        assert cli_in(dir, one<V1>(), "generate first") == 0
+        assert cli_in(dir, one<V1>(), "migrate") == 0
+        let _ = heard("")?
+
         std.sys.write_text(std.path.join(m, "0001_first.sql"), "SELECT 1;")?
         assert cli_in(dir, one<V2>(), "migrate") == 1
         assert heard("migration 1 was changed")?
-        std.sys.write_text(std.path.join(m, "0002_same.sql"), "SELECT 1;")?
+        std.sys.write_text(std.path.join(m, "0001_same.sql"), "SELECT 1;")?
         assert cli_in(dir, one<V2>(), "migrate") == 1
         assert heard("have the same number")?
         std.sys.write_text(std.path.join(m, "notes.sql"), "SELECT 1;")?
         assert cli_in(dir, one<V2>(), "migrate") == 1
         assert heard("the name must be like")?
+    }
+}
 
-        // Bad command lines.
+test "wrong command lines and files that are not a database" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("bloodborm")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
         assert cli_in(dir, one<V2>(), "generate") == 2
         assert cli_in(dir, one<V2>(), "explode") == 2
         assert cli_in(dir, one<V2>(), "plan --nope") == 2
         assert cli_in(dir, one<V2>(), "--help") == 0
-        std.sys.Fs.remove_tree(m)?
         std.sys.write_text(std.path.join(dir, "t.db"), "this is not a database, but it is long enough to look at")?
         let _ = heard("")?
         assert cli_in(dir, one<V2>(), "plan") == 1
@@ -335,7 +383,7 @@ fn on_db(dir: str, setup: str) needs { std.sys.Fs } fails { sql.Error } {
     provide { sql.sqlite.Open(std.path.join(dir, "t.db"), .{}) } { sql.exec_script(setup)? }
 }
 
-test "migrate names the right file and keeps rows of other tables" {
+test "migrate names the file that failed or changed" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let t = std.r#test.TempDir.with_prefix("bloodborm")?
         defer std.r#test.TempDir.close(move t)?
@@ -359,32 +407,77 @@ test "migrate names the right file and keeps rows of other tables" {
         assert cli_in(dir, one<V1>(), "migrate") == 1
         assert heard("migration 1 was changed")?
         std.sys.write_text(first, original)?
+    }
+}
 
-        // DROP TABLE in a rebuild does not delete the rows of other tables.
-        on_db(dir, "INSERT INTO users VALUES (1, 'ana'); INSERT INTO posts VALUES (1)")?
-        std.sys.write_text(second, "CREATE TABLE n (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO n SELECT * FROM users; DROP TABLE users; ALTER TABLE n RENAME TO users;")?
+const LINKED: str = "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE posts (u INTEGER REFERENCES users(id) ON DELETE CASCADE);"
+
+test "DROP TABLE in a rebuild keeps the rows of other tables" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("bloodborm")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        let m = std.path.join(dir, "m")
+        std.sys.Fs.make_dir_all(m)?
+        on_db(dir, "$LINKED INSERT INTO users VALUES (1, 'ana'); INSERT INTO posts VALUES (1)")?
+        std.sys.write_text(std.path.join(m, "0001_rebuild.sql"), "CREATE TABLE n (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO n SELECT * FROM users; DROP TABLE users; ALTER TABLE n RENAME TO users;")?
         assert cli_in(dir, one<V1>(), "migrate") == 0
+        // The CHECK fails if the post is gone.
         on_db(dir, "CREATE TABLE one_row (x CHECK (x = 1)); INSERT INTO one_row SELECT count(*) FROM posts")?
+    }
+}
 
-        // But rows that lose their parent are reported.
-        std.sys.write_text(std.path.join(m, "0003_orphan.sql"), "DELETE FROM users;")?
+test "rows that lose their parent are reported, also after a file that corrects others" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("bloodborm")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        let m = std.path.join(dir, "m")
+        std.sys.Fs.make_dir_all(m)?
+        on_db(dir, "$LINKED CREATE TABLE likes (u INTEGER REFERENCES users(id)); INSERT INTO users VALUES (1, 'ana'); INSERT INTO posts VALUES (1); PRAGMA foreign_keys = OFF; INSERT INTO likes VALUES (7), (8), (9)")?
+        std.sys.write_text(std.path.join(m, "0001_correct.sql"), "DELETE FROM likes;")?
+        std.sys.write_text(std.path.join(m, "0002_orphan.sql"), "DELETE FROM users;")?
         assert cli_in(dir, one<V1>(), "migrate") == 1
-        assert heard("0003_orphan.sql is applied, but now rows in posts")?
+        assert heard("0002_orphan.sql is applied, but now rows in posts")?
+    }
+}
 
-        // A foreign key that SQLite cannot use does not stop a migration.
-        std.sys.write_text(std.path.join(m, "0004_mismatch.sql"), "CREATE TABLE c (x REFERENCES posts(u));")?
+test "a foreign key that SQLite cannot check is only a note" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("bloodborm")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        let m = std.path.join(dir, "m")
+        std.sys.Fs.make_dir_all(m)?
+        std.sys.write_text(std.path.join(m, "0001_first.sql"), "$LINKED CREATE TABLE c (x REFERENCES posts(u));")?
         assert cli_in(dir, one<V1>(), "migrate") == 0
-        std.sys.write_text(std.path.join(m, "0005_drop.sql"), "DROP TABLE c;")?
+        assert heard("cannot check the foreign keys after 0001_first.sql")?
+        std.sys.write_text(std.path.join(m, "0002_drop.sql"), "DROP TABLE c;")?
         assert cli_in(dir, one<V1>(), "migrate") == 0
+        assert !heard("cannot check")?
+    }
+}
 
-        // A lost file is only a note.
-        std.sys.Fs.remove(first)?
+test "check fails while a migration is waiting, and a lost file is only a note" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("bloodborm")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        let m = std.path.join(dir, "m")
+        assert cli_in(dir, one<V1>(), "generate first") == 0
+        assert cli_in(dir, one<V1>(), "migrate") == 0
+        let _ = heard("")?
+        let data = std.path.join(m, "0002_data.sql")
+        std.sys.write_text(data, "UPDATE users SET name = 'x';")?
+        assert cli_in(dir, one<V1>(), "check") == 1
+        assert heard("a migration is waiting")?
+        std.sys.Fs.remove(data)?
+        std.sys.Fs.remove(std.path.join(m, "0001_first.sql"))?
         assert cli_in(dir, one<V1>(), "check") == 0
         assert heard("the database has migration 1, but its file is not in")?
-
-        std.sys.write_text(std.path.join(m, "0006_x.SQL"), "SELECT 1;")?
+        std.sys.write_text(std.path.join(m, "0002_x.SQL"), "SELECT 1;")?
         assert cli_in(dir, one<V1>(), "migrate") == 1
-        assert heard("0006_x.SQL: the name must be like")?
+        assert heard("0002_x.SQL: the name must be like")?
     }
 }
 

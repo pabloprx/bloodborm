@@ -59,8 +59,8 @@ priv struct IndexColumn {
 
 priv struct Column {
     priv row: ColumnRow,
-    /// `UNIQUE`, `not UNIQUE`, or `UNIQUE COLLATE X` when the index does not compare bytes.
-    priv unique: str,
+    /// The collation of its UNIQUE index, or `None` if it is not UNIQUE. BINARY compares bytes.
+    priv unique: Option<str>,
     /// True for an INTEGER PRIMARY KEY that is the rowid. It is never NULL, with or without NOT NULL.
     priv rowid: bool,
 }
@@ -83,17 +83,15 @@ priv fn read_columns(table: str) -> Vec<Column> needs { sql.Db } fails { sql.Err
         let cols = sql.query_as<IndexColumn>("PRAGMA index_xinfo(${quote_name(index.name)})", [])?.filter { c => c.key }
         if cols.len() == 1 && cols[0].name is .Some(name) {
             let key = lower(name)
-            if !std.text.eq_ignore_ascii_case(cols[0].coll, "BINARY") {
-                unique.insert(key, "UNIQUE COLLATE ${cols[0].coll}")
-            } else if !unique.contains(key) {
-                unique.insert(key, "UNIQUE")
-            }
+            let collation = std.text.ascii_upper_str(cols[0].coll)
+            if collation != "BINARY" || !unique.contains(key) { unique.insert(key, collation) }
         }
     }
     let out: Vec<Column> = []
     for row in sql.query_as<ColumnRow>("PRAGMA table_xinfo(${quote_name(table)})", [])? {
         let rowid = !pk_index && row.pk == 1 && std.text.eq_ignore_ascii_case(row.ty, "INTEGER")
-        out.push(Column { row: row.clone(), unique: unique.get(lower(row.name)) ?? "not UNIQUE", rowid })
+        let collation: Option<str> = try { .Some(unique.get(lower(row.name))?) } catch { std.NotFound => .None, }
+        out.push(Column { row: row.clone(), unique: collation, rowid })
     }
     out
 }
@@ -111,7 +109,7 @@ priv fn definition(c: Column) -> str {
     let out = "${quote_name(c.row.name)} ${c.row.ty}"
     if c.row.pk > 0 { out.push(" PRIMARY KEY") }
     if c.row.notnull { out.push(" NOT NULL") }
-    if c.unique != "not UNIQUE" { out.push(" UNIQUE") }
+    if c.unique.is_some() { out.push(" UNIQUE") }
     if c.row.dflt_value is .Some(e) { out.push(" DEFAULT $e") }
     out
 }
@@ -119,18 +117,27 @@ priv fn definition(c: Column) -> str {
 /// True when SQLite reports everything that the struct says about `c`. A `sql_type` can also hold
 /// COLLATE, REFERENCES or CHECK. The PRAGMAs do not show them, so a comparison would miss them.
 priv fn is_fully_read(spec: TableSpec, c: Column) -> bool {
-    let sql_text = spec.create_sql.replace(" ", "")
-    let plain = definition(c).replace(" ", "")
+    if has_definition(spec, c) { return true }
+    // SQLite makes no second index for a UNIQUE primary key, so it does not report that UNIQUE.
+    c.row.pk > 0 && has_definition(spec, Column { row: c.row.clone(), unique: .Some("BINARY"), rowid: c.rowid })
+}
+
+priv fn has_definition(spec: TableSpec, c: Column) -> bool {
+    let sql_text = squeeze(spec.create_sql)
+    let plain = squeeze(definition(c))
     // SQLite reports DEFAULT (1) as 1.
     let nested = match c.row.dflt_value {
         .Some(e) => {
-            let bare = e.replace(" ", "")
+            let bare = squeeze(e)
             "${plain[0..plain.len() - bare.len()]}(${bare})"
         },
         .None => plain.clone(),
     }
     sql_text.contains("$plain,") || sql_text.ends_with("$plain)") || sql_text.contains("$nested,") || sql_text.ends_with("$nested)")
 }
+
+/// Text without spaces and case, because SQLite can report a type with other ones.
+priv fn squeeze(s: str) -> str { lower(s.replace(" ", "")) }
 
 /// Asks SQLite, in a scratch table with one row, if ADD COLUMN accepts `definition`.
 priv fn can_add(definition: str, strict: bool) -> bool fails { sql.Error } {
@@ -154,8 +161,32 @@ priv fn find_column(cols: Vec<Column>, name: str) -> Option<Column> {
     .None
 }
 
-priv fn differs(mut problems: Vec<str>, at: str, what: str, db: str, code: str) {
-    problems.push("$at: the $what is different. Database: $db. Struct: $code. Change the struct to match, or write a migration by hand.")
+/// One property of a column that the database and the struct do not agree on.
+priv struct Difference {
+    priv what: str,
+    priv db: str,
+    priv code: str,
+}
+
+priv fn add_difference(mut problems: Vec<str>, at: str, d: Difference) {
+    problems.push("$at: the ${d.what} is different. Database: ${d.db}. Struct: ${d.code}. Change the struct to match, or write a migration by hand.")
+}
+
+priv fn null_text(notnull: bool) -> str { if notnull { "NOT NULL" } else { "NULL allowed" } }
+
+priv fn key_text(position: i64) -> str {
+    match position {
+        0 => "no",
+        1 => "yes",
+        _ => "column $position of a key with more than one column",
+    }
+}
+
+priv fn unique_text(collation: Option<str>) -> str {
+    match collation {
+        .None => "not UNIQUE",
+        .Some(c) => if c == "BINARY" { "UNIQUE" } else { "UNIQUE COLLATE $c" },
+    }
 }
 
 priv fn default_text(d: Option<str>) -> str {
@@ -182,22 +213,22 @@ priv fn compare_column(at: str, want: Column, have: Column, mut problems: Vec<st
         problems.push("$at: this is a generated column in the database. A struct cannot describe it. Write a migration by hand.")
         return
     }
-    if lower(want.row.ty.replace(" ", "")) != lower(have.row.ty.replace(" ", "")) {
-        differs(mut problems, at, "type", have.row.ty, want.row.ty)
+    if squeeze(want.row.ty) != squeeze(have.row.ty) {
+        add_difference(mut problems, at, Difference { what: "type", db: have.row.ty.clone(), code: want.row.ty.clone() })
     }
     if (want.row.pk > 0) != (have.row.pk > 0) || (want.row.pk > 1) != (have.row.pk > 1) {
-        differs(mut problems, at, "primary key", if have.row.pk > 0 { "yes" } else { "no" }, if want.row.pk > 0 { "yes" } else { "no" })
+        add_difference(mut problems, at, Difference { what: "primary key", db: key_text(have.row.pk), code: key_text(want.row.pk) })
         return
     }
     if want.row.notnull != have.row.notnull && !(want.rowid && have.rowid) {
-        differs(mut problems, at, "NULL rule", if have.row.notnull { "NOT NULL" } else { "NULL allowed" }, if want.row.notnull { "NOT NULL" } else { "NULL allowed" })
+        add_difference(mut problems, at, Difference { what: "NULL rule", db: null_text(have.row.notnull), code: null_text(want.row.notnull) })
     }
     if !same_default(want.row.dflt_value, have.row.dflt_value) {
-        differs(mut problems, at, "default", default_text(have.row.dflt_value), default_text(want.row.dflt_value))
+        add_difference(mut problems, at, Difference { what: "default", db: default_text(have.row.dflt_value), code: default_text(want.row.dflt_value) })
     }
     // A primary key is already unique.
     if want.row.pk == 0 && want.unique != have.unique {
-        differs(mut problems, at, "UNIQUE rule", have.unique, want.unique)
+        add_difference(mut problems, at, Difference { what: "UNIQUE rule", db: unique_text(have.unique), code: unique_text(want.unique) })
     }
 }
 
@@ -205,7 +236,8 @@ priv fn compare_column(at: str, want: Column, have: Column, mut problems: Vec<st
 priv fn add_column(table: str, strict: bool, want: Column, mut taken: Set<str>, mut p: Plan) fails { sql.Error } {
     let row = want.row.clone()
     let at = "${table}.${row.name}"
-    let unique = want.unique != "not UNIQUE"
+    let unique = want.unique.is_some()
+    let has_default = canon_default(row.dflt_value) != ""
     if row.pk > 0 {
         p.problems.push("$at: SQLite cannot add a primary key to a table that exists. Write a migration by hand.")
         return
@@ -214,16 +246,16 @@ priv fn add_column(table: str, strict: bool, want: Column, mut taken: Set<str>, 
         p.problems.push("$at: a new NOT NULL UNIQUE column has no safe value for the rows that exist. Make the field an Option, or write a migration by hand.")
         return
     }
-    if unique && row.dflt_value.is_some() {
+    if unique && has_default {
         p.problems.push("$at: a new UNIQUE column with a default gives the same value to all the rows that exist. Remove the default, or write a migration by hand.")
         return
     }
-    if row.notnull && row.dflt_value.is_none() {
+    if row.notnull && !has_default {
         p.problems.push("$at: a new NOT NULL column needs a value for the rows that exist. Add a default_expr, or make the field an Option.")
         return
     }
     // ADD COLUMN does not accept UNIQUE. The index below adds it.
-    let sql_text = definition(Column { row: row.clone(), unique: "not UNIQUE", rowid: false })
+    let sql_text = definition(Column { row: row.clone(), unique: .None, rowid: false })
     if !can_add(sql_text, strict)? {
         let hint = if strict { "The table is STRICT, so use a STRICT type and a constant default of that type" } else { "Use a constant default" }
         p.problems.push("$at: SQLite cannot add a column with the type ${row.ty} and the default ${default_text(row.dflt_value)}. $hint, or write a migration by hand.")
@@ -239,6 +271,9 @@ priv fn add_column(table: str, strict: bool, want: Column, mut taken: Set<str>, 
     }
 }
 
+/// Tables that belong to SQLite or to the migration history. `key` is lowercase.
+priv fn is_reserved(key: str) -> bool { key == "schema_migrations" || key.starts_with("sqlite_") }
+
 /// Compares `specs` with the open database. It changes nothing in that database.
 pub fn plan(specs: [TableSpec]) -> Plan needs { sql.Db } fails { sql.Error } {
     let p = Plan { statements: [], problems: [], notes: [] }
@@ -248,7 +283,7 @@ pub fn plan(specs: [TableSpec]) -> Plan needs { sql.Db } fails { sql.Error } {
     let declared: Set<str> = Set.new()
     for spec in specs {
         let key = lower(spec.name)
-        if key == "schema_migrations" || key.starts_with("sqlite_") {
+        if is_reserved(key) {
             p.problems.push("${spec.name}: this table name is reserved. Give the struct another table name.")
             continue
         }
@@ -303,7 +338,7 @@ pub fn plan(specs: [TableSpec]) -> Plan needs { sql.Db } fails { sql.Error } {
     }
     for o in objects {
         let key = lower(o.name)
-        if o.kind == "table" && key != "schema_migrations" && !key.starts_with("sqlite_") && !declared.contains(key) {
+        if o.kind == "table" && !is_reserved(key) && !declared.contains(key) {
             p.notes.push("${o.name}: this table is in the database but no struct describes it. BloodbORM ignores it.")
         }
     }
