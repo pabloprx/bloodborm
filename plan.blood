@@ -29,6 +29,7 @@ pub fn Plan.is_clean(p: Plan) -> bool { p.statements.is_empty() && p.problems.is
 priv struct Object {
     @sql.Row(column: "type") priv kind: str,
     priv name: str,
+    priv sql: Option<str>,
 }
 
 @derive(sql.Row)
@@ -50,11 +51,18 @@ priv struct IndexRow {
 }
 
 @derive(sql.Row)
-priv struct IndexColumn { priv name: Option<str> }
+priv struct IndexColumn {
+    priv name: Option<str>,
+    priv coll: str,
+    priv key: bool,
+}
 
 priv struct Column {
     priv row: ColumnRow,
-    priv unique: bool,
+    /// `UNIQUE`, `not UNIQUE`, or `UNIQUE COLLATE X` when the index does not compare bytes.
+    priv unique: str,
+    /// True for an INTEGER PRIMARY KEY that is the rowid. It is never NULL, with or without NOT NULL.
+    priv rowid: bool,
 }
 
 priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
@@ -66,15 +74,26 @@ priv fn quote_name(name: str) -> str {
 
 /// Reads the columns of `table`. The wanted and the real schema both come through here.
 priv fn read_columns(table: str) -> Vec<Column> needs { sql.Db } fails { sql.Error } {
-    let unique: Set<str> = Set.new()
+    let unique: Map<str, str> = Map.new()
+    // SQLite makes an index for a primary key only when the key is not the rowid.
+    let pk_index = false
     for index in sql.query_as<IndexRow>("PRAGMA index_list(${quote_name(table)})", [])? {
+        if index.origin == "pk" { pk_index = true }
         if !index.unique || index.partial || index.origin == "pk" { continue }
-        let cols = sql.query_as<IndexColumn>("PRAGMA index_info(${quote_name(index.name)})", [])?
-        if cols.len() == 1 && cols[0].name is .Some(name) { unique.insert(lower(name)) }
+        let cols = sql.query_as<IndexColumn>("PRAGMA index_xinfo(${quote_name(index.name)})", [])?.filter { c => c.key }
+        if cols.len() == 1 && cols[0].name is .Some(name) {
+            let key = lower(name)
+            if !std.text.eq_ignore_ascii_case(cols[0].coll, "BINARY") {
+                unique.insert(key, "UNIQUE COLLATE ${cols[0].coll}")
+            } else if !unique.contains(key) {
+                unique.insert(key, "UNIQUE")
+            }
+        }
     }
     let out: Vec<Column> = []
     for row in sql.query_as<ColumnRow>("PRAGMA table_xinfo(${quote_name(table)})", [])? {
-        out.push(Column { row: row.clone(), unique: unique.contains(lower(row.name)) })
+        let rowid = !pk_index && row.pk == 1 && std.text.eq_ignore_ascii_case(row.ty, "INTEGER")
+        out.push(Column { row: row.clone(), unique: unique.get(lower(row.name)) ?? "not UNIQUE", rowid })
     }
     out
 }
@@ -87,16 +106,43 @@ priv fn wanted_columns(spec: TableSpec) -> Vec<Column> fails { sql.Error } {
     }
 }
 
+/// The column as SQL, in the order that `sql.Table` writes it.
+priv fn definition(c: Column) -> str {
+    let out = "${quote_name(c.row.name)} ${c.row.ty}"
+    if c.row.pk > 0 { out.push(" PRIMARY KEY") }
+    if c.row.notnull { out.push(" NOT NULL") }
+    if c.unique != "not UNIQUE" { out.push(" UNIQUE") }
+    if c.row.dflt_value is .Some(e) { out.push(" DEFAULT $e") }
+    out
+}
+
+/// True when SQLite reports everything that the struct says about `c`. A `sql_type` can also hold
+/// COLLATE, REFERENCES or CHECK. The PRAGMAs do not show them, so a comparison would miss them.
+priv fn is_fully_read(spec: TableSpec, c: Column) -> bool {
+    let sql_text = spec.create_sql.replace(" ", "")
+    let plain = definition(c).replace(" ", "")
+    // SQLite reports DEFAULT (1) as 1.
+    let nested = match c.row.dflt_value {
+        .Some(e) => {
+            let bare = e.replace(" ", "")
+            "${plain[0..plain.len() - bare.len()]}(${bare})"
+        },
+        .None => plain.clone(),
+    }
+    sql_text.contains("$plain,") || sql_text.ends_with("$plain)") || sql_text.contains("$nested,") || sql_text.ends_with("$nested)")
+}
+
 /// Asks SQLite, in a scratch table with one row, if ADD COLUMN accepts `definition`.
-priv fn can_add(definition: str) -> bool fails { sql.Error } {
+priv fn can_add(definition: str, strict: bool) -> bool fails { sql.Error } {
+    let options = if strict { " STRICT" } else { "" }
     try {
         provide { sql.sqlite.Memory } {
-            sql.exec_script("CREATE TABLE t (bloodborm_probe INTEGER); INSERT INTO t VALUES (1)")?
+            sql.exec_script("CREATE TABLE t (bloodborm_probe INTEGER)$options; INSERT INTO t VALUES (1)")?
             sql.exec_script("ALTER TABLE t ADD COLUMN ${definition}")?
         }
         true
     } catch {
-        sql.Error.Syntax { .. } | sql.Error.Usage | sql.Error.Constraint => false,
+        sql.Error.Syntax { .. } | sql.Error.Usage | sql.Error.Constraint | sql.Error.Decode => false,
         _ => ?,
     }
 }
@@ -119,46 +165,56 @@ priv fn default_text(d: Option<str>) -> str {
     }
 }
 
-priv fn is_rowid(c: Column) -> bool { c.row.pk == 1 && std.text.eq_ignore_ascii_case(c.row.ty, "INTEGER") }
+/// Defaults with the same meaning give the same text: keywords have no case, and NULL is no default.
+priv fn same_default(a: Option<str>, b: Option<str>) -> bool { canon_default(a) == canon_default(b) }
+
+priv fn canon_default(d: Option<str>) -> str {
+    let .Some(e) = d else { return "" }
+    match lower(e) {
+        "null" => "",
+        "current_timestamp" | "current_date" | "current_time" | "true" | "false" => lower(e),
+        _ => e.clone(),
+    }
+}
 
 priv fn compare_column(at: str, want: Column, have: Column, mut problems: Vec<str>) {
     if have.row.hidden != 0 {
         problems.push("$at: this is a generated column in the database. A struct cannot describe it. Write a migration by hand.")
         return
     }
-    if !std.text.eq_ignore_ascii_case(want.row.ty, have.row.ty) {
+    if lower(want.row.ty.replace(" ", "")) != lower(have.row.ty.replace(" ", "")) {
         differs(mut problems, at, "type", have.row.ty, want.row.ty)
     }
     if (want.row.pk > 0) != (have.row.pk > 0) || (want.row.pk > 1) != (have.row.pk > 1) {
         differs(mut problems, at, "primary key", if have.row.pk > 0 { "yes" } else { "no" }, if want.row.pk > 0 { "yes" } else { "no" })
         return
     }
-    // An INTEGER PRIMARY KEY is never NULL, with or without NOT NULL.
-    if want.row.notnull != have.row.notnull && !(is_rowid(want) && is_rowid(have)) {
+    if want.row.notnull != have.row.notnull && !(want.rowid && have.rowid) {
         differs(mut problems, at, "NULL rule", if have.row.notnull { "NOT NULL" } else { "NULL allowed" }, if want.row.notnull { "NOT NULL" } else { "NULL allowed" })
     }
-    if want.row.dflt_value != have.row.dflt_value {
+    if !same_default(want.row.dflt_value, have.row.dflt_value) {
         differs(mut problems, at, "default", default_text(have.row.dflt_value), default_text(want.row.dflt_value))
     }
     // A primary key is already unique.
     if want.row.pk == 0 && want.unique != have.unique {
-        differs(mut problems, at, "UNIQUE rule", if have.unique { "UNIQUE" } else { "not UNIQUE" }, if want.unique { "UNIQUE" } else { "not UNIQUE" })
+        differs(mut problems, at, "UNIQUE rule", have.unique, want.unique)
     }
 }
 
 /// Plans ADD COLUMN for `want`. `taken` holds the lowercase names already used in the database.
-priv fn add_column(table: str, want: Column, mut taken: Set<str>, mut p: Plan) fails { sql.Error } {
+priv fn add_column(table: str, strict: bool, want: Column, mut taken: Set<str>, mut p: Plan) fails { sql.Error } {
     let row = want.row.clone()
     let at = "${table}.${row.name}"
+    let unique = want.unique != "not UNIQUE"
     if row.pk > 0 {
         p.problems.push("$at: SQLite cannot add a primary key to a table that exists. Write a migration by hand.")
         return
     }
-    if want.unique && row.notnull {
+    if unique && row.notnull {
         p.problems.push("$at: a new NOT NULL UNIQUE column has no safe value for the rows that exist. Make the field an Option, or write a migration by hand.")
         return
     }
-    if want.unique && row.dflt_value.is_some() {
+    if unique && row.dflt_value.is_some() {
         p.problems.push("$at: a new UNIQUE column with a default gives the same value to all the rows that exist. Remove the default, or write a migration by hand.")
         return
     }
@@ -166,15 +222,15 @@ priv fn add_column(table: str, want: Column, mut taken: Set<str>, mut p: Plan) f
         p.problems.push("$at: a new NOT NULL column needs a value for the rows that exist. Add a default_expr, or make the field an Option.")
         return
     }
-    let definition = "${quote_name(row.name)} ${row.ty}"
-    if row.notnull { definition.push(" NOT NULL") }
-    if row.dflt_value is .Some(e) { definition.push(" DEFAULT $e") }
-    if !can_add(definition)? {
-        p.problems.push("$at: SQLite cannot add a column with the default ${default_text(row.dflt_value)}. Use a constant default, or write a migration by hand.")
+    // ADD COLUMN does not accept UNIQUE. The index below adds it.
+    let sql_text = definition(Column { row: row.clone(), unique: "not UNIQUE", rowid: false })
+    if !can_add(sql_text, strict)? {
+        let hint = if strict { "The table is STRICT, so use a STRICT type and a constant default of that type" } else { "Use a constant default" }
+        p.problems.push("$at: SQLite cannot add a column with the type ${row.ty} and the default ${default_text(row.dflt_value)}. $hint, or write a migration by hand.")
         return
     }
-    p.statements.push("ALTER TABLE ${quote_name(table)} ADD COLUMN $definition")
-    if want.unique {
+    p.statements.push("ALTER TABLE ${quote_name(table)} ADD COLUMN $sql_text")
+    if unique {
         let index = "${table}_${row.name}_unique"
         if !taken.insert(lower(index)) {
             p.problems.push("$at: the index name $index is already used. Write a migration by hand.")
@@ -186,7 +242,7 @@ priv fn add_column(table: str, want: Column, mut taken: Set<str>, mut p: Plan) f
 /// Compares `specs` with the open database. It changes nothing in that database.
 pub fn plan(specs: [TableSpec]) -> Plan needs { sql.Db } fails { sql.Error } {
     let p = Plan { statements: [], problems: [], notes: [] }
-    let objects = sql.query_as<Object>("SELECT type, name FROM sqlite_master WHERE type <> 'trigger' ORDER BY name", [])?
+    let objects = sql.query_as<Object>("SELECT type, name, sql FROM sqlite_master WHERE type <> 'trigger' ORDER BY name", [])?
     let taken: Set<str> = Set.new()
     for o in objects { taken.insert(lower(o.name)) }
     let declared: Set<str> = Set.new()
@@ -208,6 +264,13 @@ pub fn plan(specs: [TableSpec]) -> Plan needs { sql.Db } fails { sql.Error } {
                 continue
             },
         }
+        let hidden = want.filter { c => !is_fully_read(spec, c) }
+        if !hidden.is_empty() {
+            for c in hidden {
+                p.problems.push("${spec.name}.${c.row.name}: the sql_type or default_expr has more than a type or a value, for example COLLATE, REFERENCES or CHECK. BloodbORM cannot compare that. Remove it from the struct. If you need it, write it in a migration by hand.")
+            }
+            continue
+        }
         let found: Option<Object> = .None
         for o in objects { if lower(o.name) == key { found = .Some(o.clone()) } }
         let .Some(object) = found else {
@@ -223,6 +286,9 @@ pub fn plan(specs: [TableSpec]) -> Plan needs { sql.Db } fails { sql.Error } {
             continue
         }
         let have = read_columns(object.name)?
+        // The table options come after the last `)`.
+        let parts = lower(object.sql ?? "").split(")")
+        let strict = parts[parts.len() - 1].contains("strict")
         for h in have {
             if find_column(want, h.row.name).is_none() {
                 p.problems.push("${object.name}.${h.row.name}: this column is in the database but not in the struct. Add the field back. If you renamed or removed it, write a migration by hand.")
@@ -231,7 +297,7 @@ pub fn plan(specs: [TableSpec]) -> Plan needs { sql.Db } fails { sql.Error } {
         for w in want {
             match find_column(have, w.row.name) {
                 .Some(h) => compare_column("${object.name}.${w.row.name}", w, h, mut p.problems),
-                .None => add_column(object.name, w, mut taken, mut p)?,
+                .None => add_column(object.name, strict, w, mut taken, mut p)?,
             }
         }
     }

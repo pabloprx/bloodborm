@@ -3,7 +3,7 @@
 BloodbORM compares your Blood structs with a SQLite database and writes the migration between them.
 It is a small library and command line, like Drizzle Kit, for the [Blood](https://blood-lang.org) language.
 
-> **Pre-alpha.** Blood is pre-alpha, and so is this. It needs Blood 0.0.19. Make a backup before you migrate data that you need.
+> **Pre-alpha.** Blood is pre-alpha, and so is this. It needs Blood 0.0.19. Make a backup before you migrate data that you need: see [Backups](#backups).
 
 ## Quick start
 
@@ -76,18 +76,61 @@ blood build app.main -o ./app-db
 ./app-db plan
 ```
 
-In code, `bloodborm.plan(specs)` returns the same plan for the open `sql.Db`: `statements`, `problems` and `notes`.
+### If your app already has a `main`
+
+Blood 0.0.19 refuses to build a second `main` that uses `sql.sqlite` in the same package (`unsupported generics`). Put the command line in its own package. In `app/main.blood`, keep your `main` and add a public list of the tables:
+
+```blood
+pub fn tables() -> Vec<bloodborm.TableSpec> { [bloodborm.table<User>()] }
+```
+
+Add `"dbtool"` to `members` in `workspace.blood`. Make `dbtool/package.blood`:
+
+```blood
+Package {
+    name: "dbtool"
+    entry: "dbtool.main"
+    deps: [
+        Dep { name: "app", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodborm", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
+```
+
+And `dbtool/main.blood`:
+
+```blood
+namespace dbtool
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    bloodborm.run(app.tables(), std.os.args())
+}
+```
+
+Run `blood pkg lock`, then `blood build dbtool.main -o ./app-db`.
+
+### In code
+
+`bloodborm.plan(specs)` returns the same plan for the open `sql.Db`: `statements`, `problems` and `notes`.
 
 ## Commands
 
 | Command | What it does | Exit status |
 |---|---|---|
 | `plan` | Shows the SQL and the problems | 1 if there are problems |
-| `generate NAME` | Writes the next `NNNN_NAME.sql`. It never overwrites a file | 1 if there are files to apply, problems, or no changes |
-| `migrate` | Applies new files in order, each one in a transaction | 1 if a file fails |
-| `check` | Compares only. Use it in CI | 1 if the database is different |
+| `generate NAME` | Writes the next `NNNN_NAME.sql`. `NAME` can have a-z, 0-9 and `_`. It never overwrites a file | 1 if there are files to apply, problems, or no changes |
+| `migrate` | Applies new files in order, each one in a transaction | 1 if a file fails. The files before it stay applied |
+| `check` | Compares only | 1 if the database is different |
 
-`--db FILE` sets the database (default `app.db`). `--dir FOLDER` sets the migrations folder (default `migrations`). A wrong command line exits with 2.
+`--db FILE` sets the database (default `app.db`). `--dir FOLDER` sets the migrations folder (default `migrations`). A wrong command line or a bad `NAME` exits with 2. All other errors exit with 1.
+
+In CI there is no database yet. Run `migrate` on a new file first, then `check`:
+
+```sh
+./app-db --db ci.db migrate && ./app-db --db ci.db check
+```
 
 ## What it changes, and what it does not
 
@@ -101,11 +144,20 @@ All other changes are problems: a removed or renamed column, or a different type
 
 To make such a change, write the SQL yourself in the next file, for example `migrations/0002_rename.sql`, and run `migrate`. Then `check` tells you if the result matches the structs.
 
+`migrate` runs with foreign keys off. So you can copy a table, drop the old one and rename the copy, and `ON DELETE CASCADE` does not delete the rows of other tables. This also means that a `DELETE` in a migration does not cascade. After each file, `migrate` stops with an error if more rows than before point to rows that do not exist. That file is already applied: correct the rows in a new migration.
+
+## Backups
+
+`migrate` moves all changes into the database file before it exits. If another program uses the database, some changes can stay in `app.db-wal`. The safe way to make a backup is `sqlite3 app.db ".backup backup.db"`. If you copy files, stop the other programs and copy `app.db` and `app.db-wal` together.
+
 ## Limits
 
 - SQLite only. No relations, foreign keys or CHECK rules.
+- A `sql_type` or `default_expr` with `COLLATE`, `REFERENCES` or `CHECK` is a problem, because BloodbORM cannot compare it. If you need one of these, write it in a migration by hand. BloodbORM does not report these rules when only the database has them.
 - It ignores tables with no struct, normal indexes, and unique indexes that are partial or have more than one column.
 - The engine is `bsqlite`, which is written in Blood. It does not accept all SQLite SQL. For example, version 0.0.19 refuses `DEFAULT (1+1)`.
+- `bsqlite` 0.0.19 cannot open a database after `ANALYZE` or `PRAGMA optimize`, or with `auto_vacuum`. To correct this, use the `sqlite3` tool: `DROP TABLE sqlite_stat1;`, or `PRAGMA auto_vacuum=0; VACUUM;`.
+- The database cannot be a symlink, a read-only file or a UTF-16 database.
 - All commands open an existing database for writing and set it to WAL mode, also `plan` and `check`.
-- Do not run two `migrate` commands at the same time.
+- Do not run two `migrate` or two `generate` commands at the same time. Two `generate` commands can write files with the same number, and then `migrate` refuses them.
 - Do not edit a migration after you apply it. `migrate` stops if a file changed.

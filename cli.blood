@@ -32,6 +32,9 @@ priv struct Stop { priv message: str }
 @derive(sql.Row, Copy)
 priv struct Applied { priv version: i64 }
 
+@derive(sql.Row)
+priv struct BrokenLink { priv table: str }
+
 priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("$text\n")?
 }
@@ -53,13 +56,15 @@ priv fn read_migrations(dir: str) -> Vec<sql.Migration> needs { std.sys.Fs } fai
     let out: Vec<sql.Migration> = []
     try {
         if !std.sys.Fs.exists(dir)? { return out }
-        for entry in std.sys.Fs.list(dir)? {
-            if !entry.name.ends_with(".sql") { continue }
+        let listing = std.sys.Fs.list_lossless(dir)?
+        if !listing.invalid.is_empty() { fail Stop { message: "$dir: a file name is not UTF-8 text. Rename or remove that file." } }
+        for entry in listing.entries {
+            if !lower(entry.name).ends_with(".sql") { continue }
             let stem = entry.name[0..entry.name.len() - 4].clone()
             let cut = stem.find("_") ?? 0
             let digits = stem[0..cut].clone()
             let version: i64 = if digits.starts_with("+") { 0 } else { std.num.parse_i64(digits) ?? 0 }
-            if version < 1 || cut + 1 == stem.len() {
+            if version < 1 || cut + 1 == stem.len() || !entry.name.ends_with(".sql") {
                 fail Stop { message: "${std.path.join(dir, entry.name)}: the name must be like 0001_create_users.sql" }
             }
             let path = std.path.join(dir, entry.name)
@@ -83,11 +88,19 @@ priv fn read_migrations(dir: str) -> Vec<sql.Migration> needs { std.sys.Fs } fai
 }
 
 /// The migration numbers that the database has, or none before the first migration.
-priv fn applied_versions() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    let has = sql.query_as<Object>("SELECT type, name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'", [])?
+priv fn applied_versions() -> Vec<i64> needs { sql.Db } fails { sql.Error, Stop } {
+    let has = sql.query_as<Object>("SELECT type, name, sql FROM sqlite_master WHERE type = 'table' AND lower(name) = 'schema_migrations'", [])?
     let out: Vec<i64> = []
     if has.is_empty() { return out }
-    for row in sql.query_as<Applied>("SELECT version FROM schema_migrations", [])? { out.push(row.version) }
+    try {
+        // `name` and `checksum` are here to find a table that another tool made.
+        for row in sql.query_as<Applied>("SELECT version, name, checksum FROM schema_migrations", [])? { out.push(row.version) }
+    } catch {
+        sql.Error.Decode | sql.Error.NotFound | sql.Error.Syntax { .. } => {
+            fail Stop { message: "the table schema_migrations has a different format. Another migration tool made it. BloodbORM cannot use this database." }
+        },
+        e => { fail e },
+    }
     out
 }
 
@@ -101,23 +114,43 @@ priv fn newest(applied: Vec<i64>) -> i64 {
     top
 }
 
+/// Without the file of an applied migration, the folder cannot build a new database.
+priv fn note_missing(dir: str, files: Vec<sql.Migration>, applied: Vec<i64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let present = files.map { m => m.version }
+    for v in applied {
+        if !present.contains(v) {
+            say("note: the database has migration $v, but its file is not in $dir. Restore it: a new database needs it.")?
+        }
+    }
+}
+
 /// What the database looks like now.
 priv struct State {
     priv plan: Plan,
     priv applied: Vec<i64>,
+    /// Files that are not applied yet.
+    priv waiting: Vec<sql.Migration>,
 }
 
-priv fn read_open(specs: [TableSpec]) -> State needs { sql.Db } fails { sql.Error } {
-    State { plan: plan(specs)?, applied: applied_versions()? }
+priv fn read_open(files: Vec<sql.Migration>, specs: [TableSpec]) -> State needs { sql.Db } fails { sql.Error, Stop } {
+    let applied = applied_versions()?
+    State { plan: plan(specs)?, applied, waiting: pending(files, applied) }
 }
 
-/// Reads the database file. A missing file counts as an empty database and is not created.
-priv fn read_state(db: str, specs: [TableSpec]) -> State needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
-    if std.sys.Fs.exists(db)? {
-        provide { sql.sqlite.Open(db, .{}) } { read_open(specs)? }
+/// Reads the files and the database. A missing database counts as empty and is not created.
+priv fn read_state(args: Args, specs: [TableSpec]) -> State needs { std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
+    let files = read_migrations(args.dir)?
+    let state = if std.sys.Fs.exists(args.db)? {
+        provide { sql.sqlite.Open(args.db, .{}) } { read_open(files, specs)? }
     } else {
-        provide { sql.sqlite.Memory } { read_open(specs)? }
+        provide { sql.sqlite.Memory } { read_open(files, specs)? }
     }
+    note_missing(args.dir, files, state.applied)?
+    state
+}
+
+priv fn note_waiting(state: State) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !state.waiting.is_empty() { say("note: ${state.waiting[0].name}.sql is not applied yet. Run migrate first.")? }
 }
 
 priv fn show_plan(p: Plan) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -138,13 +171,12 @@ priv fn is_migration_name(name: str) -> bool {
 
 priv fn generate(args: Args, name: str, specs: [TableSpec]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
     if !is_migration_name(name) {
-        fail Stop { message: "the migration name can only have a-z, 0-9 and _" }
+        std.sys.Stdio.eprintln("error: the migration name can only have a-z, 0-9 and _")
+        return 2
     }
-    let files = read_migrations(args.dir)?
-    let state = read_state(args.db, specs)?
-    let waiting = pending(files, state.applied)
-    if !waiting.is_empty() {
-        fail Stop { message: "${waiting[0].name}.sql is not applied yet. Run migrate first." }
+    let state = read_state(args, specs)?
+    if !state.waiting.is_empty() {
+        fail Stop { message: "${state.waiting[0].name}.sql is not applied yet. Run migrate first." }
     }
     if state.plan.is_clean() { fail Stop { message: "no changes, so there is nothing to generate" } }
     if !state.plan.problems.is_empty() {
@@ -152,6 +184,7 @@ priv fn generate(args: Args, name: str, specs: [TableSpec]) -> u8 needs { std.sy
         return 1
     }
     let last = newest(state.applied)
+    if last == std.i64.MAX { fail Stop { message: "the last applied migration has the largest number possible, so there is no next number" } }
     let file = ""
     file.push_u64_pad_start((last + 1).to_u64(), 4, std.text.Char('0'))
     file.push("_$name.sql")
@@ -173,34 +206,73 @@ priv fn generate(args: Args, name: str, specs: [TableSpec]) -> u8 needs { std.sy
     0
 }
 
-priv fn apply(args: Args, files: Vec<sql.Migration>) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
+/// Rows that point to a row that does not exist, as the name of their table. `None` if SQLite cannot
+/// check: a foreign key points to a column that is not unique. Only a migration can correct that, so
+/// it must not stop one.
+priv fn broken_links() -> Option<Vec<str>> needs { sql.Db } fails { sql.Error } {
+    try {
+        .Some(sql.query_as<BrokenLink>("PRAGMA foreign_key_check", [])?.map { r => r.table.clone() })
+    } catch {
+        sql.Error.Syntax { .. } => .None,
+        e => { fail e },
+    }
+}
+
+priv fn apply(args: Args, files: Vec<sql.Migration>) -> u8 needs { sql.Db, sql.sqlite.Sqlite, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
     let applied = applied_versions()?
+    note_missing(args.dir, files, applied)?
     let waiting = pending(files, applied)
     if !waiting.is_empty() && waiting[0].version < newest(applied) {
         fail Stop { message: "${waiting[0].name}.sql is older than the last applied migration. Give it a higher number." }
     }
-    try {
-        sql.migrate(files)?
-    } catch {
-        sql.Error.MigrationMismatch { version } => {
-            fail Stop { message: "migration $version was changed after it was applied. Restore the file and put the change in a new migration." }
-        },
-        e => {
-            let left = pending(files, applied_versions()?)
-            if left.is_empty() { fail e }
-            fail Stop { message: "${left[0].name}.sql failed and was rolled back ($e). Check its SQL. It must not have BEGIN or COMMIT." }
-        },
+    // The usual way to change a column is to copy the table and drop the old one. With foreign keys on,
+    // that DROP deletes the rows of other tables (ON DELETE CASCADE). A file cannot turn them off,
+    // because SQLite ignores that PRAGMA in a transaction.
+    sql.sqlite.Sqlite.pragma_exec("foreign_keys = OFF")?
+    let before: Option<Vec<str>> = if waiting.is_empty() { .None } else { broken_links()? }
+    // One file at a time, so a message can name the right file.
+    for m in files {
+        let is_new = !applied.contains(m.version)
+        try {
+            sql.migrate([m.clone()])?
+        } catch {
+            sql.Error.Busy => { fail sql.Error.Busy },
+            sql.Error.Timeout => { fail sql.Error.Timeout },
+            e => {
+                if is_new { fail Stop { message: "${m.name}.sql failed and was rolled back ($e). Check its SQL. It must have at least one statement, and no BEGIN or COMMIT." } }
+                if e is .MigrationMismatch || e is .Usage {
+                    fail Stop { message: "migration ${m.version} was changed after it was applied. Restore the file and put the change in a new migration." }
+                }
+                fail e
+            },
+        }
+        if !is_new { continue }
+        say("Applied ${m.name}.sql")?
+        if before is .Some(old) && broken_links()? is .Some(left) && left.len() > old.len() {
+            fail Stop { message: "${m.name}.sql is applied, but now rows in ${left[left.len() - 1]} point to rows that do not exist. Run PRAGMA foreign_key_check to find them, and correct them in a new migration." }
+        }
     }
-    for m in waiting { say("Applied ${m.name}.sql")? }
     if waiting.is_empty() { say("Nothing to apply.")? }
     0
 }
 
+/// Moves all changes from `FILE-wal` into `FILE`, so a copy of `FILE` is complete.
+priv fn empty_wal(db: str) needs { sql.sqlite.Sqlite, std.sys.Stdio } {
+    let why = try {
+        if sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?.busy == 0 { "" } else { "Busy" }
+    } catch {
+        e => "$e",
+    }
+    if why != "" {
+        std.sys.Stdio.eprintln("note: some changes are still in $db-wal ($why). Another program probably uses the database. A backup needs that file too.")
+    }
+}
+
 priv fn database_error(db: str, e: sql.Error) -> Stop {
     let why = match e {
-        .Connection | .Internal => "cannot be opened as a SQLite database",
+        .Connection | .Internal => "cannot be opened as a SQLite database. It must be a UTF-8 SQLite file that you can write, and not a symlink. If you deleted the database, also delete $db-wal",
         .Busy | .Timeout => "is busy. Close the other program that uses it",
-        .Usage => "has something that the bsqlite engine does not support, for example an index or a default with an expression",
+        .Usage => "has something that the bsqlite engine does not support. Usual causes: ANALYZE or PRAGMA optimize (run DROP TABLE sqlite_stat1), auto_vacuum (run PRAGMA auto_vacuum=0; VACUUM), or an index or a default with an expression",
         _ => "failed ($e)",
     }
     Stop { message: "$db: the database $why" }
@@ -210,20 +282,29 @@ priv fn dispatch(args: Args, specs: [TableSpec]) -> u8 needs { std.sys.Fs, std.s
     if args.db.is_empty() || args.dir.is_empty() { fail Stop { message: "--db and --dir must not be empty" } }
     match args.action {
         .Plan => {
-            let p = read_state(args.db, specs)?.plan
+            let state = read_state(args, specs)?
+            let p = state.plan
+            note_waiting(state)?
             show_plan(p)?
             if p.problems.is_empty() { 0 } else { 1 }
         },
         .Check => {
-            let p = read_state(args.db, specs)?.plan
-            show_plan(p)?
-            if p.is_clean() { 0 } else { 1 }
+            let state = read_state(args, specs)?
+            note_waiting(state)?
+            show_plan(state.plan)?
+            if state.plan.is_clean() { return 0 }
+            let next = if !state.waiting.is_empty() { "Run migrate." } else if state.plan.problems.is_empty() { "Run generate, then migrate." } else { "Fix the problems first." }
+            say("The database does not match the structs. $next")?
+            1
         },
         .Generate { name } => generate(args, name, specs)?,
         .Migrate => {
             let files = read_migrations(args.dir)?
             if files.is_empty() { fail Stop { message: "${args.dir}: there are no migration files. Run generate first." } }
-            provide { sql.sqlite.Open(args.db, .{}) } { apply(args, files)? }
+            provide { sql.sqlite.Open(args.db, .{}) } {
+                defer empty_wal(args.db)
+                apply(args, files)?
+            }
         },
     }
 }

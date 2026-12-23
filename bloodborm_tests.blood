@@ -39,6 +39,37 @@ pub struct BadDefault { pub id: i64, pub name: str, @sql.Table(default_expr: "lo
 @sql.Table(name: "users")
 pub struct Renamed { pub id: i64, pub full_name: Option<str> }
 
+@derive(sql.Table)
+@sql.Table(name: "users")
+pub struct Hidden {
+    pub id: i64,
+    pub name: str,
+    @sql.Table(sql_type: "TEXT COLLATE NOCASE") pub email: Option<str>,
+    @sql.Table(sql_type: "INTEGER REFERENCES users(id)") pub boss: Option<i64>,
+    @sql.Table(default_expr: "'x' COLLATE NOCASE") pub tag: Option<str>,
+}
+
+@derive(sql.Table)
+@sql.Table(name: "users")
+pub struct Defaults {
+    pub id: i64,
+    pub name: str,
+    @sql.Table(sql_type: "VARCHAR(20)") pub code: Option<str>,
+    @sql.Table(default_expr: "(-1)") pub a: i64,
+    @sql.Table(default_expr: "-1.5") pub b: f64,
+    @sql.Table(default_expr: "TRUE") pub c: bool,
+    @sql.Table(default_expr: "NULL") pub d: Option<str>,
+    @sql.Table(sql_type: "DECIMAL(10, 2)", default_expr: "('a, b')") pub e: str,
+}
+
+@derive(sql.Table)
+@sql.Table(name: "users")
+pub struct TextNumber { pub id: i64, pub name: str, @sql.Table(default_expr: "'abc'") pub age: i64 }
+
+@derive(sql.Table)
+@sql.Table(name: "users")
+pub struct UniqueName { pub id: i64, @sql.Table(unique: true) pub name: str }
+
 @derive(sql.Table, Copy)
 @sql.Table(name: "schema_migrations")
 pub struct Reserved { pub id: i64 }
@@ -136,7 +167,7 @@ test "changed columns are blocked" {
     assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?, "users.name: the NULL rule")
     assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'x')")?, "users.name: the default")
     assert blocked(against<V1>("CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL)")?, "users.id: the primary key")
-    assert blocked(against<V1>("CREATE TABLE users (id INTEGER, name TEXT NOT NULL, PRIMARY KEY (id, name))")?, "users.name: the primary key")
+    assert blocked(against<V1>("CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (id, name))")?, "users.name: the primary key")
     assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")?, "users.name: the UNIQUE rule")
     assert blocked(against<V1>("${USERS}; CREATE UNIQUE INDEX n ON users (name)")?, "users.name: the UNIQUE rule")
     assert blocked(against<NotNullUnique>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL)")?, "users.email: the UNIQUE rule")
@@ -145,6 +176,53 @@ test "changed columns are blocked" {
 
 test "partial and multi-column unique indexes are not UNIQUE" {
     assert against<V1>("${USERS}; CREATE UNIQUE INDEX a ON users (name) WHERE id > 5; CREATE UNIQUE INDEX b ON users (name, id); CREATE INDEX c ON users (name)")?.is_clean()
+}
+
+test "sql_type rules that SQLite does not report are blocked" {
+    for setup in [USERS, "SELECT 1"] {
+        let p = against<Hidden>(setup)?
+        assert p.statements.is_empty()
+        assert p.problems.len() == 3
+        for x in p.problems { assert x.contains("BloodbORM cannot compare that") }
+    }
+}
+
+test "types and defaults of every form can be added and created" {
+    for setup in [USERS, "SELECT 1"] {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script(setup)?
+            let p = bloodborm.plan(one<Defaults>())?
+            assert p.problems.is_empty()
+            run_plan(p)?
+            assert bloodborm.plan(one<Defaults>())?.is_clean()
+        }
+    }
+}
+
+test "types and defaults with the same meaning are equal" {
+    assert against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT NULL)")?.is_clean()
+    assert against<TimeDefault>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, at TEXT NOT NULL DEFAULT current_timestamp)")?.is_clean()
+    let p = against<Defaults>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, code varchar( 20 ))")?
+    assert p.problems.is_empty()
+    assert p.statements.len() == 5
+    // The case of a text value has a meaning.
+    assert blocked(against<DefaultUnique>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE DEFAULT 'X')")?, "users.email: the default")
+}
+
+test "a UNIQUE index with another collation is different" {
+    assert against<UniqueName>("${USERS}; CREATE UNIQUE INDEX a ON users (name)")?.is_clean()
+    assert blocked(against<UniqueName>("${USERS}; CREATE UNIQUE INDEX a ON users (name COLLATE NOCASE)")?, "Database: UNIQUE COLLATE NOCASE. Struct: UNIQUE.")
+}
+
+test "an INTEGER PRIMARY KEY that is not the rowid can be NULL" {
+    assert blocked(against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY DESC, name TEXT NOT NULL)")?, "users.id: the NULL rule")
+    assert against<V1>("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID")?.is_clean()
+}
+
+test "new columns follow the rules of a STRICT table" {
+    assert blocked(against<TextNumber>("$USERS STRICT")?, "The table is STRICT")
+    assert against<TextNumber>(USERS)?.problems.is_empty()
+    assert against<V2>("$USERS STRICT")?.problems.is_empty()
 }
 
 test "one problem blocks all the SQL, and a possible rename is a problem" {
@@ -190,15 +268,18 @@ test "the command line plans, generates, migrates and checks" {
         assert cli_in(dir, one<V1>(), "migrate") == 1
         assert heard("no migration files")?
         for bad in ["Bad", "a-b", "../x", "a.sql"] {
-            assert cli_in(dir, one<V1>(), "generate $bad") == 1
+            assert cli_in(dir, one<V1>(), "generate $bad") == 2
             assert heard("can only have")?
         }
         assert cli_in(dir, one<V1>(), "generate first") == 0
         assert std.sys.Fs.read_text(std.path.join(m, "0001_first.sql"))?.starts_with("CREATE TABLE \"users\"")
+        assert cli_in(dir, one<V1>(), "check") == 1
+        assert heard("does not match the structs. Run migrate.")?
         assert cli_in(dir, one<V1>(), "generate again") == 1
         assert heard("0001_first.sql is not applied yet")?
         assert cli_in(dir, one<V1>(), "migrate") == 0
         assert heard("Applied 0001_first.sql")?
+        assert std.sys.Fs.read_text(std.path.join(dir, "t.db-wal"))? == ""
         assert cli_in(dir, one<V1>(), "migrate") == 0
         assert heard("Nothing to apply")?
         assert cli_in(dir, one<V1>(), "check") == 0
@@ -211,6 +292,7 @@ test "the command line plans, generates, migrates and checks" {
         assert std.sys.Fs.list(m)?.len() == 1
 
         assert cli_in(dir, one<V2>(), "check") == 1
+        assert heard("Run generate, then migrate.")?
         assert cli_in(dir, one<V2>(), "generate more") == 0
         assert cli_in(dir, one<V2>(), "migrate") == 0
         assert cli_in(dir, one<V2>(), "check") == 0
@@ -240,9 +322,87 @@ test "the command line plans, generates, migrates and checks" {
         assert cli_in(dir, one<V2>(), "explode") == 2
         assert cli_in(dir, one<V2>(), "plan --nope") == 2
         assert cli_in(dir, one<V2>(), "--help") == 0
+        std.sys.Fs.remove_tree(m)?
         std.sys.write_text(std.path.join(dir, "t.db"), "this is not a database, but it is long enough to look at")?
         let _ = heard("")?
         assert cli_in(dir, one<V2>(), "plan") == 1
         assert heard("cannot be opened as a SQLite database")?
+    }
+}
+
+/// Runs `setup` on the database in `dir`.
+fn on_db(dir: str, setup: str) needs { std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(std.path.join(dir, "t.db"), .{}) } { sql.exec_script(setup)? }
+}
+
+test "migrate names the right file and keeps rows of other tables" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("bloodborm")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        let m = std.path.join(dir, "m")
+        std.sys.Fs.make_dir_all(m)?
+        let first = std.path.join(m, "0001_first.sql")
+        let second = std.path.join(m, "0002_second.sql")
+
+        // A file that fails is named, also after a good file.
+        std.sys.write_text(first, "$USERS; CREATE TABLE posts (u INTEGER REFERENCES users(id) ON DELETE CASCADE);")?
+        std.sys.write_text(second, "BEGIN; CREATE TABLE b (x); COMMIT;")?
+        assert cli_in(dir, one<V1>(), "migrate") == 1
+        let said = "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}"
+        assert said.contains("Applied 0001_first.sql")
+        assert said.contains("0002_second.sql failed")
+
+        // An applied file that has no SQL now was changed.
+        let original = std.sys.Fs.read_text(first)?
+        std.sys.write_text(first, "-- nothing")?
+        assert cli_in(dir, one<V1>(), "migrate") == 1
+        assert heard("migration 1 was changed")?
+        std.sys.write_text(first, original)?
+
+        // DROP TABLE in a rebuild does not delete the rows of other tables.
+        on_db(dir, "INSERT INTO users VALUES (1, 'ana'); INSERT INTO posts VALUES (1)")?
+        std.sys.write_text(second, "CREATE TABLE n (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO n SELECT * FROM users; DROP TABLE users; ALTER TABLE n RENAME TO users;")?
+        assert cli_in(dir, one<V1>(), "migrate") == 0
+        on_db(dir, "CREATE TABLE one_row (x CHECK (x = 1)); INSERT INTO one_row SELECT count(*) FROM posts")?
+
+        // But rows that lose their parent are reported.
+        std.sys.write_text(std.path.join(m, "0003_orphan.sql"), "DELETE FROM users;")?
+        assert cli_in(dir, one<V1>(), "migrate") == 1
+        assert heard("0003_orphan.sql is applied, but now rows in posts")?
+
+        // A foreign key that SQLite cannot use does not stop a migration.
+        std.sys.write_text(std.path.join(m, "0004_mismatch.sql"), "CREATE TABLE c (x REFERENCES posts(u));")?
+        assert cli_in(dir, one<V1>(), "migrate") == 0
+        std.sys.write_text(std.path.join(m, "0005_drop.sql"), "DROP TABLE c;")?
+        assert cli_in(dir, one<V1>(), "migrate") == 0
+
+        // A lost file is only a note.
+        std.sys.Fs.remove(first)?
+        assert cli_in(dir, one<V1>(), "check") == 0
+        assert heard("the database has migration 1, but its file is not in")?
+
+        std.sys.write_text(std.path.join(m, "0006_x.SQL"), "SELECT 1;")?
+        assert cli_in(dir, one<V1>(), "migrate") == 1
+        assert heard("0006_x.SQL: the name must be like")?
+    }
+}
+
+test "schema_migrations: other formats, other case and the last number" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("bloodborm")?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        on_db(dir, "CREATE TABLE schema_migrations (version VARCHAR NOT NULL PRIMARY KEY); INSERT INTO schema_migrations VALUES ('20240101')")?
+        assert cli_in(dir, one<V1>(), "plan") == 1
+        assert heard("schema_migrations has a different format")?
+        on_db(dir, "DROP TABLE schema_migrations; CREATE TABLE SCHEMA_MIGRATIONS (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)")?
+        assert cli_in(dir, one<V1>(), "generate first") == 0
+        assert cli_in(dir, one<V1>(), "migrate") == 0
+        assert cli_in(dir, one<V1>(), "migrate") == 0
+        assert heard("Nothing to apply")?
+        on_db(dir, "INSERT INTO schema_migrations VALUES (9223372036854775807, 'x', 'x')")?
+        assert cli_in(dir, one<V2>(), "generate more") == 1
+        assert heard("there is no next number")?
     }
 }
