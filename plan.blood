@@ -155,10 +155,7 @@ priv fn can_add(definition: str, strict: bool) -> bool needs { std.sys.Clock } f
 }
 
 priv fn find_column(cols: Vec<Column>, name: str) -> Option<Column> {
-    for c in cols {
-        if std.text.eq_ignore_ascii_case(c.row.name, name) { return .Some(c.clone()) }
-    }
-    .None
+    cols.find { c => std.text.eq_ignore_ascii_case(c.row.name, name) }
 }
 
 /// One property of a column that the database and the struct do not agree on.
@@ -189,16 +186,9 @@ priv fn unique_text(collation: Option<str>) -> str {
     }
 }
 
-priv fn default_text(d: Option<str>) -> str {
-    match d {
-        .Some(e) => e.clone(),
-        .None => "none",
-    }
-}
+priv fn default_text(d: Option<str>) -> str { (d ?? "none").clone() }
 
 /// Defaults with the same meaning give the same text: keywords have no case, and NULL is no default.
-priv fn same_default(a: Option<str>, b: Option<str>) -> bool { canon_default(a) == canon_default(b) }
-
 priv fn canon_default(d: Option<str>) -> str {
     let .Some(e) = d else { return "" }
     match lower(e) {
@@ -223,7 +213,7 @@ priv fn compare_column(at: str, want: Column, have: Column, mut problems: Vec<st
     if want.row.notnull != have.row.notnull && !(want.rowid && have.rowid) {
         add_difference(mut problems, at, Difference { what: "NULL rule", db: null_text(have.row.notnull), code: null_text(want.row.notnull) })
     }
-    if !same_default(want.row.dflt_value, have.row.dflt_value) {
+    if canon_default(want.row.dflt_value) != canon_default(have.row.dflt_value) {
         add_difference(mut problems, at, Difference { what: "default", db: default_text(have.row.dflt_value), code: default_text(want.row.dflt_value) })
     }
     // A primary key is already unique.
@@ -306,9 +296,7 @@ pub fn plan(specs: [TableSpec]) -> Plan needs { sql.Db, std.sys.Clock } fails { 
             }
             continue
         }
-        let found: Option<Object> = .None
-        for o in objects { if lower(o.name) == key { found = .Some(o.clone()) } }
-        let .Some(object) = found else {
+        let .Some(object) = objects.find { o => lower(o.name) == key } else {
             if !taken.insert(key) {
                 p.problems.push("${spec.name}: a new index in this plan uses this name. Give the struct another table name.")
             }

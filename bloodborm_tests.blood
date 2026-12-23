@@ -345,25 +345,6 @@ test "the command line plans, generates, migrates and checks" {
     }
 }
 
-test "a migration that fails leaves nothing behind" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
-        let t = std.r#test.TempDir.with_prefix("bloodborm")?
-        defer std.r#test.TempDir.close(move t)?
-        let dir = t.path().clone()
-        let m = std.path.join(dir, "m")
-        assert cli_in(dir, one<V1>(), "generate first") == 0
-        assert cli_in(dir, one<V1>(), "migrate") == 0
-        let _ = heard("")?
-
-        std.sys.write_text(std.path.join(m, "0002_bad.sql"), "CREATE TABLE half (x); INSERT INTO nope VALUES (1);")?
-        assert cli_in(dir, one<V1>(), "migrate") == 1
-        assert heard("0002_bad.sql failed and was rolled back")?
-        assert cli_in(dir, one<V1>(), "plan") == 0
-        assert !heard("half")?
-        std.sys.Fs.remove(std.path.join(m, "0002_bad.sql"))?
-    }
-}
-
 test "migration files that are wrong are refused" {
     provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let t = std.r#test.TempDir.with_prefix("bloodborm")?
@@ -424,6 +405,14 @@ test "migrate names the file that failed or changed" {
         let said = "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}"
         assert said.contains("Applied 0001_first.sql")
         assert said.contains("0002_second.sql failed")
+
+        // A file that fails leaves nothing behind.
+        let _ = heard("")?
+        std.sys.write_text(second, "CREATE TABLE half (x); INSERT INTO nope VALUES (1);")?
+        assert cli_in(dir, one<V1>(), "migrate") == 1
+        assert heard("0002_second.sql failed and was rolled back")?
+        assert cli_in(dir, one<V1>(), "plan") == 0
+        assert !heard("half")?
 
         // An applied file that has no SQL now was changed.
         let original = std.sys.Fs.read_text(first)?

@@ -149,11 +149,9 @@ priv fn read_state(args: Args, specs: [TableSpec]) -> State needs { std.sys.Cloc
     state
 }
 
-priv fn note_waiting(state: State) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn show(state: State) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !state.waiting.is_empty() { say("note: ${state.waiting[0].name}.sql is not applied yet. Run migrate first.")? }
-}
-
-priv fn show_plan(p: Plan) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = state.plan
     for n in p.notes { say("note: $n")? }
     for x in p.problems { say("problem: $x")? }
     for s in p.statements { say("$s;")? }
@@ -180,7 +178,7 @@ priv fn generate(args: Args, name: str, specs: [TableSpec]) -> u8 needs { std.sy
     }
     if state.plan.is_clean() { fail Stop { message: "no changes, so there is nothing to generate" } }
     if !state.plan.problems.is_empty() {
-        show_plan(state.plan)?
+        show(state)?
         return 1
     }
     let last = newest(state.applied)
@@ -251,7 +249,10 @@ priv fn apply(args: Args, files: Vec<sql.Migration>) -> u8 needs { sql.Db, sql.s
             sql.Error.Busy => { fail sql.Error.Busy },
             sql.Error.Timeout => { fail sql.Error.Timeout },
             e => {
-                if is_new { fail Stop { message: "${m.name}.sql failed and was rolled back ($e). Check its SQL. It must have at least one statement, and no BEGIN, COMMIT or CREATE TRIGGER." } }
+                if is_new {
+                    let hint = if e is .Connection || e is .Internal { "Possible causes: the disk is full, or the file changes about 1 GB or more. For a large table, put the copy in one file, and the DROP TABLE and RENAME in the next file." } else { "Check its SQL. It must have at least one statement, and no BEGIN, COMMIT or CREATE TRIGGER." }
+                    fail Stop { message: "${m.name}.sql failed and was rolled back ($e). $hint" }
+                }
                 if e is .MigrationMismatch || e is .Usage {
                     fail Stop { message: "migration ${m.version} was changed after it was applied. Restore the file and put the change in a new migration." }
                 }
@@ -298,15 +299,12 @@ priv fn dispatch(args: Args, specs: [TableSpec]) -> u8 needs { std.sys.Clock, st
     match args.action {
         .Plan => {
             let state = read_state(args, specs)?
-            let p = state.plan
-            note_waiting(state)?
-            show_plan(p)?
-            if p.problems.is_empty() { 0 } else { 1 }
+            show(state)?
+            if state.plan.problems.is_empty() { 0 } else { 1 }
         },
         .Check => {
             let state = read_state(args, specs)?
-            note_waiting(state)?
-            show_plan(state.plan)?
+            show(state)?
             if state.plan.is_clean() && state.waiting.is_empty() { return 0 }
             if state.plan.is_clean() {
                 say("But a migration is waiting. Run migrate.")?
