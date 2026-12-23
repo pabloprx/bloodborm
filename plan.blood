@@ -1,0 +1,246 @@
+/// Compares `@derive(sql.Table)` structs with a SQLite database and plans the safe steps between them.
+namespace bloodborm;
+
+/// One table the database should have. Build it with [[table]].
+pub struct TableSpec {
+    pub name: str,
+    pub create_sql: str,
+}
+
+/// The table that the struct `T` describes.
+pub fn table<T: sql.Table>() -> TableSpec {
+    TableSpec { name: T.table_name(), create_sql: T.create_table_sql(.Sqlite) }
+}
+
+/// What must change. A plan with problems has no statements: a migration is all or nothing.
+pub struct Plan {
+    /// SQL to run, in order, without a final `;`.
+    pub statements: Vec<str>,
+    /// Changes that need a person. Each one says what to do.
+    pub problems: Vec<str>,
+    /// Facts that block nothing.
+    pub notes: Vec<str>,
+}
+
+/// True when the database matches the structs.
+pub fn Plan.is_clean(p: Plan) -> bool { p.statements.is_empty() && p.problems.is_empty() }
+
+@derive(sql.Row)
+priv struct Object {
+    @sql.Row(column: "type") priv kind: str,
+    priv name: str,
+}
+
+@derive(sql.Row)
+priv struct ColumnRow {
+    priv name: str,
+    @sql.Row(column: "type") priv ty: str,
+    priv notnull: bool,
+    priv dflt_value: Option<str>,
+    priv pk: i64,
+    priv hidden: i64,
+}
+
+@derive(sql.Row)
+priv struct IndexRow {
+    priv name: str,
+    priv unique: bool,
+    priv origin: str,
+    priv partial: bool,
+}
+
+@derive(sql.Row)
+priv struct IndexColumn { priv name: Option<str> }
+
+priv struct Column {
+    priv row: ColumnRow,
+    priv unique: bool,
+}
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+priv fn quote_name(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"${escaped}\""
+}
+
+/// Reads the columns of `table`. The wanted and the real schema both come through here.
+priv fn read_columns(table: str) -> Vec<Column> needs { sql.Db } fails { sql.Error } {
+    let unique: Set<str> = Set.new()
+    for index in sql.query_as<IndexRow>("PRAGMA index_list(${quote_name(table)})", [])? {
+        if !index.unique || index.partial || index.origin == "pk" { continue }
+        let cols = sql.query_as<IndexColumn>("PRAGMA index_info(${quote_name(index.name)})", [])?
+        if cols.len() == 1 && cols[0].name is .Some(name) { unique.insert(lower(name)) }
+    }
+    let out: Vec<Column> = []
+    for row in sql.query_as<ColumnRow>("PRAGMA table_xinfo(${quote_name(table)})", [])? {
+        out.push(Column { row: row.clone(), unique: unique.contains(lower(row.name)) })
+    }
+    out
+}
+
+/// The columns SQLite makes from the struct, read from a scratch database.
+priv fn wanted_columns(spec: TableSpec) -> Vec<Column> fails { sql.Error } {
+    provide { sql.sqlite.Memory } {
+        sql.exec_script(spec.create_sql)?
+        read_columns(spec.name)?
+    }
+}
+
+/// Asks SQLite, in a scratch table with one row, if ADD COLUMN accepts `definition`.
+priv fn can_add(definition: str) -> bool fails { sql.Error } {
+    try {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script("CREATE TABLE t (bloodborm_probe INTEGER); INSERT INTO t VALUES (1)")?
+            sql.exec_script("ALTER TABLE t ADD COLUMN ${definition}")?
+        }
+        true
+    } catch {
+        sql.Error.Syntax { .. } | sql.Error.Usage | sql.Error.Constraint => false,
+        _ => ?,
+    }
+}
+
+priv fn find_column(cols: Vec<Column>, name: str) -> Option<Column> {
+    for c in cols {
+        if std.text.eq_ignore_ascii_case(c.row.name, name) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn differs(mut problems: Vec<str>, at: str, what: str, db: str, code: str) {
+    problems.push("$at: the $what is different. Database: $db. Struct: $code. Change the struct to match, or write a migration by hand.")
+}
+
+priv fn default_text(d: Option<str>) -> str {
+    match d {
+        .Some(e) => e.clone(),
+        .None => "none",
+    }
+}
+
+priv fn is_rowid(c: Column) -> bool { c.row.pk == 1 && std.text.eq_ignore_ascii_case(c.row.ty, "INTEGER") }
+
+priv fn compare_column(at: str, want: Column, have: Column, mut problems: Vec<str>) {
+    if have.row.hidden != 0 {
+        problems.push("$at: this is a generated column in the database. A struct cannot describe it. Write a migration by hand.")
+        return
+    }
+    if !std.text.eq_ignore_ascii_case(want.row.ty, have.row.ty) {
+        differs(mut problems, at, "type", have.row.ty, want.row.ty)
+    }
+    if (want.row.pk > 0) != (have.row.pk > 0) || (want.row.pk > 1) != (have.row.pk > 1) {
+        differs(mut problems, at, "primary key", if have.row.pk > 0 { "yes" } else { "no" }, if want.row.pk > 0 { "yes" } else { "no" })
+        return
+    }
+    // An INTEGER PRIMARY KEY is never NULL, with or without NOT NULL.
+    if want.row.notnull != have.row.notnull && !(is_rowid(want) && is_rowid(have)) {
+        differs(mut problems, at, "NULL rule", if have.row.notnull { "NOT NULL" } else { "NULL allowed" }, if want.row.notnull { "NOT NULL" } else { "NULL allowed" })
+    }
+    if want.row.dflt_value != have.row.dflt_value {
+        differs(mut problems, at, "default", default_text(have.row.dflt_value), default_text(want.row.dflt_value))
+    }
+    // A primary key is already unique.
+    if want.row.pk == 0 && want.unique != have.unique {
+        differs(mut problems, at, "UNIQUE rule", if have.unique { "UNIQUE" } else { "not UNIQUE" }, if want.unique { "UNIQUE" } else { "not UNIQUE" })
+    }
+}
+
+/// Plans ADD COLUMN for `want`. `taken` holds the lowercase names already used in the database.
+priv fn add_column(table: str, want: Column, mut taken: Set<str>, mut p: Plan) fails { sql.Error } {
+    let row = want.row.clone()
+    let at = "${table}.${row.name}"
+    if row.pk > 0 {
+        p.problems.push("$at: SQLite cannot add a primary key to a table that exists. Write a migration by hand.")
+        return
+    }
+    if want.unique && row.notnull {
+        p.problems.push("$at: a new NOT NULL UNIQUE column has no safe value for the rows that exist. Make the field an Option, or write a migration by hand.")
+        return
+    }
+    if want.unique && row.dflt_value.is_some() {
+        p.problems.push("$at: a new UNIQUE column with a default gives the same value to all the rows that exist. Remove the default, or write a migration by hand.")
+        return
+    }
+    if row.notnull && row.dflt_value.is_none() {
+        p.problems.push("$at: a new NOT NULL column needs a value for the rows that exist. Add a default_expr, or make the field an Option.")
+        return
+    }
+    let definition = "${quote_name(row.name)} ${row.ty}"
+    if row.notnull { definition.push(" NOT NULL") }
+    if row.dflt_value is .Some(e) { definition.push(" DEFAULT $e") }
+    if !can_add(definition)? {
+        p.problems.push("$at: SQLite cannot add a column with the default ${default_text(row.dflt_value)}. Use a constant default, or write a migration by hand.")
+        return
+    }
+    p.statements.push("ALTER TABLE ${quote_name(table)} ADD COLUMN $definition")
+    if want.unique {
+        let index = "${table}_${row.name}_unique"
+        if !taken.insert(lower(index)) {
+            p.problems.push("$at: the index name $index is already used. Write a migration by hand.")
+        }
+        p.statements.push("CREATE UNIQUE INDEX ${quote_name(index)} ON ${quote_name(table)} (${quote_name(row.name)})")
+    }
+}
+
+/// Compares `specs` with the open database. It changes nothing in that database.
+pub fn plan(specs: [TableSpec]) -> Plan needs { sql.Db } fails { sql.Error } {
+    let p = Plan { statements: [], problems: [], notes: [] }
+    let objects = sql.query_as<Object>("SELECT type, name FROM sqlite_master WHERE type <> 'trigger' ORDER BY name", [])?
+    let taken: Set<str> = Set.new()
+    for o in objects { taken.insert(lower(o.name)) }
+    let declared: Set<str> = Set.new()
+    for spec in specs {
+        let key = lower(spec.name)
+        if key == "schema_migrations" || key.starts_with("sqlite_") {
+            p.problems.push("${spec.name}: this table name is reserved. Give the struct another table name.")
+            continue
+        }
+        if !declared.insert(key.clone()) {
+            p.problems.push("${spec.name}: two structs use this table name. Remove one of them.")
+            continue
+        }
+        let made = try wanted_columns(spec)
+        let want: Vec<Column> = match made {
+            .Ok(cols) => cols,
+            .Err(e) => {
+                p.problems.push("${spec.name}: the database engine refuses this struct ($e). Check its sql_type and default_expr. SQL: ${spec.create_sql}")
+                continue
+            },
+        }
+        let found: Option<Object> = .None
+        for o in objects { if lower(o.name) == key { found = .Some(o.clone()) } }
+        let .Some(object) = found else {
+            if !taken.insert(key) {
+                p.problems.push("${spec.name}: a new index in this plan uses this name. Give the struct another table name.")
+            }
+            // Without IF NOT EXISTS, a table that appears in the meantime is an error and not a silent skip.
+            p.statements.push(spec.create_sql.replace("CREATE TABLE IF NOT EXISTS ", "CREATE TABLE "))
+            continue
+        }
+        if object.kind != "table" {
+            p.problems.push("${spec.name}: the database has a ${object.kind} with this name. Rename it, or give the struct another table name.")
+            continue
+        }
+        let have = read_columns(object.name)?
+        for h in have {
+            if find_column(want, h.row.name).is_none() {
+                p.problems.push("${object.name}.${h.row.name}: this column is in the database but not in the struct. Add the field back. If you renamed or removed it, write a migration by hand.")
+            }
+        }
+        for w in want {
+            match find_column(have, w.row.name) {
+                .Some(h) => compare_column("${object.name}.${w.row.name}", w, h, mut p.problems),
+                .None => add_column(object.name, w, mut taken, mut p)?,
+            }
+        }
+    }
+    for o in objects {
+        let key = lower(o.name)
+        if o.kind == "table" && key != "schema_migrations" && !key.starts_with("sqlite_") && !declared.contains(key) {
+            p.notes.push("${o.name}: this table is in the database but no struct describes it. BloodbORM ignores it.")
+        }
+    }
+    if !p.problems.is_empty() { p.statements.clear() }
+    p
+}

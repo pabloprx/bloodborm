@@ -1,0 +1,29 @@
+/// Example app: two tables and the BloodbORM command line.
+namespace bloodborm.demo
+
+@derive(sql.Table)
+@sql.Table(name: "users")
+pub struct User {
+    pub id: i64,
+    @sql.Table(unique: true) pub email: str,
+    pub bio: Option<str>,
+    @sql.Table(default_expr: "1") pub active: bool,
+}
+
+@derive(sql.Table)
+@sql.Table(name: "posts")
+pub struct Post {
+    pub id: i64,
+    pub user_id: i64,
+    pub title: str,
+    @sql.Table(default_expr: "''") pub body: str,
+}
+
+/// Every table of the app.
+pub fn tables() -> Vec<bloodborm.TableSpec> {
+    [bloodborm.table<User>(), bloodborm.table<Post>()]
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    bloodborm.run(tables(), std.os.args())
+}

@@ -1,0 +1,244 @@
+/// The command line for a program that calls [[run]] with its tables.
+namespace bloodborm;
+
+@derive(cli.Command)
+priv enum Action {
+    @cli.Command(help: "Show the SQL that makes the database match the structs")
+    Plan,
+    @cli.Command(help: "Write that SQL to the next migration file")
+    Generate {
+        @cli.Command(positional: true, help: "Name of the migration: a-z, 0-9 and _")
+        name: str,
+    },
+    @cli.Command(help: "Apply the migration files that the database does not have")
+    Migrate,
+    @cli.Command(help: "Exit with 1 if the database does not match the structs")
+    Check,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "bloodborm")
+priv struct Args {
+    @cli.Command(help: "SQLite database file", default: "app.db")
+    priv db: str,
+    @cli.Command(help: "Folder of the migration files", default: "migrations")
+    priv dir: str,
+    priv action: Action,
+}
+
+/// A failure with a message for the person at the terminal.
+priv struct Stop { priv message: str }
+
+@derive(sql.Row, Copy)
+priv struct Applied { priv version: i64 }
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+priv fn file_error(e: std.sys.IoError) -> Stop {
+    let why = match e.kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a folder",
+        .IsDir => "is a folder",
+        _ => "cannot be read or written",
+    }
+    Stop { message: "${e.path}: $why" }
+}
+
+/// Reads `NNNN_name.sql` files, sorted by number. A missing folder has no files.
+priv fn read_migrations(dir: str) -> Vec<sql.Migration> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<sql.Migration> = []
+    try {
+        if !std.sys.Fs.exists(dir)? { return out }
+        for entry in std.sys.Fs.list(dir)? {
+            if !entry.name.ends_with(".sql") { continue }
+            let stem = entry.name[0..entry.name.len() - 4].clone()
+            let cut = stem.find("_") ?? 0
+            let digits = stem[0..cut].clone()
+            let version: i64 = if digits.starts_with("+") { 0 } else { std.num.parse_i64(digits) ?? 0 }
+            if version < 1 || cut + 1 == stem.len() {
+                fail Stop { message: "${std.path.join(dir, entry.name)}: the name must be like 0001_create_users.sql" }
+            }
+            let path = std.path.join(dir, entry.name)
+            let up = try { std.sys.Fs.read_text(path)? } catch {
+                std.Malformed { .. } => { fail Stop { message: "$path: the file is not UTF-8 text" } },
+                std.sys.IoError { kind, path: p } => { fail file_error(std.sys.IoError { kind, path: p }) },
+            }
+            out.push(sql.Migration { version, name: stem, up })
+        }
+    } catch {
+        std.sys.IoError { kind, path } => { fail file_error(std.sys.IoError { kind, path }) },
+        Stop { message } => { fail Stop { message } },
+    }
+    out.sort_by { (a: sql.Migration, b: sql.Migration) -> Ordering => a.version.cmp(b.version) }
+    for i in 1..out.len() {
+        if out[i].version == out[i - 1].version {
+            fail Stop { message: "$dir: ${out[i - 1].name}.sql and ${out[i].name}.sql have the same number" }
+        }
+    }
+    out
+}
+
+/// The migration numbers that the database has, or none before the first migration.
+priv fn applied_versions() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let has = sql.query_as<Object>("SELECT type, name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'", [])?
+    let out: Vec<i64> = []
+    if has.is_empty() { return out }
+    for row in sql.query_as<Applied>("SELECT version FROM schema_migrations", [])? { out.push(row.version) }
+    out
+}
+
+priv fn pending(files: Vec<sql.Migration>, applied: Vec<i64>) -> Vec<sql.Migration> {
+    files.filter { m => !applied.contains(m.version) }
+}
+
+priv fn newest(applied: Vec<i64>) -> i64 {
+    let top: i64 = 0
+    for v in applied { if v > top { top = v } }
+    top
+}
+
+/// What the database looks like now.
+priv struct State {
+    priv plan: Plan,
+    priv applied: Vec<i64>,
+}
+
+priv fn read_open(specs: [TableSpec]) -> State needs { sql.Db } fails { sql.Error } {
+    State { plan: plan(specs)?, applied: applied_versions()? }
+}
+
+/// Reads the database file. A missing file counts as an empty database and is not created.
+priv fn read_state(db: str, specs: [TableSpec]) -> State needs { std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    if std.sys.Fs.exists(db)? {
+        provide { sql.sqlite.Open(db, .{}) } { read_open(specs)? }
+    } else {
+        provide { sql.sqlite.Memory } { read_open(specs)? }
+    }
+}
+
+priv fn show_plan(p: Plan) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for n in p.notes { say("note: $n")? }
+    for x in p.problems { say("problem: $x")? }
+    for s in p.statements { say("$s;")? }
+    if p.is_clean() { say("No changes. The database matches the structs.")? }
+    if !p.problems.is_empty() { say("Nothing can be generated until the problems are fixed.")? }
+}
+
+priv fn is_migration_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '_' { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn generate(args: Args, name: str, specs: [TableSpec]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
+    if !is_migration_name(name) {
+        fail Stop { message: "the migration name can only have a-z, 0-9 and _" }
+    }
+    let files = read_migrations(args.dir)?
+    let state = read_state(args.db, specs)?
+    let waiting = pending(files, state.applied)
+    if !waiting.is_empty() {
+        fail Stop { message: "${waiting[0].name}.sql is not applied yet. Run migrate first." }
+    }
+    if state.plan.is_clean() { fail Stop { message: "no changes, so there is nothing to generate" } }
+    if !state.plan.problems.is_empty() {
+        show_plan(state.plan)?
+        return 1
+    }
+    let last = newest(state.applied)
+    let file = ""
+    file.push_u64_pad_start((last + 1).to_u64(), 4, std.text.Char('0'))
+    file.push("_$name.sql")
+    let text = ""
+    for s in state.plan.statements { text.push("$s;\n") }
+    std.sys.Fs.make_dir_all(args.dir)?
+    let path = std.path.join(args.dir, file)
+    // CreateNew fails if the file exists, so nothing is overwritten.
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.write_all(fd, text)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            // Half a migration must not stay on disk.
+            std.sys.Fs.remove(path)?
+            fail std.sys.IoError { kind, path: at }
+        },
+    }
+    say("Wrote $path. Read it, then run migrate.")?
+    0
+}
+
+priv fn apply(args: Args, files: Vec<sql.Migration>) -> u8 needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
+    let applied = applied_versions()?
+    let waiting = pending(files, applied)
+    if !waiting.is_empty() && waiting[0].version < newest(applied) {
+        fail Stop { message: "${waiting[0].name}.sql is older than the last applied migration. Give it a higher number." }
+    }
+    try {
+        sql.migrate(files)?
+    } catch {
+        sql.Error.MigrationMismatch { version } => {
+            fail Stop { message: "migration $version was changed after it was applied. Restore the file and put the change in a new migration." }
+        },
+        e => {
+            let left = pending(files, applied_versions()?)
+            if left.is_empty() { fail e }
+            fail Stop { message: "${left[0].name}.sql failed and was rolled back ($e). Check its SQL. It must not have BEGIN or COMMIT." }
+        },
+    }
+    for m in waiting { say("Applied ${m.name}.sql")? }
+    if waiting.is_empty() { say("Nothing to apply.")? }
+    0
+}
+
+priv fn database_error(db: str, e: sql.Error) -> Stop {
+    let why = match e {
+        .Connection | .Internal => "cannot be opened as a SQLite database",
+        .Busy | .Timeout => "is busy. Close the other program that uses it",
+        .Usage => "has something that the bsqlite engine does not support, for example an index or a default with an expression",
+        _ => "failed ($e)",
+    }
+    Stop { message: "$db: the database $why" }
+}
+
+priv fn dispatch(args: Args, specs: [TableSpec]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { sql.Error, std.sys.IoError, Stop } {
+    if args.db.is_empty() || args.dir.is_empty() { fail Stop { message: "--db and --dir must not be empty" } }
+    match args.action {
+        .Plan => {
+            let p = read_state(args.db, specs)?.plan
+            show_plan(p)?
+            if p.problems.is_empty() { 0 } else { 1 }
+        },
+        .Check => {
+            let p = read_state(args.db, specs)?.plan
+            show_plan(p)?
+            if p.is_clean() { 0 } else { 1 }
+        },
+        .Generate { name } => generate(args, name, specs)?,
+        .Migrate => {
+            let files = read_migrations(args.dir)?
+            if files.is_empty() { fail Stop { message: "${args.dir}: there are no migration files. Run generate first." } }
+            provide { sql.sqlite.Open(args.db, .{}) } { apply(args, files)? }
+        },
+    }
+}
+
+/// Runs one command line and returns the exit status: 0 for success, 1 for a failure or a
+/// difference, 2 for a wrong command line.
+pub fn run(specs: [TableSpec], argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let args = try { cli.parse<Args>(argv)? } catch {
+        u => { return cli.report(move u) },
+    }
+    let stop = try { return dispatch(args, specs)? } catch {
+        Stop { message } => Stop { message },
+        std.sys.IoError { kind, path } => file_error(std.sys.IoError { kind, path }),
+        e => database_error(args.db, e),
+    }
+    std.sys.Stdio.eprintln("error: ${stop.message}")
+    1
+}

@@ -1,6 +1,6 @@
 Package {
     name: "bloodborm"
-    entry: "bloodborm.demo"
+    entry: "bloodborm.demo.main"
     toolchain: "0.0.19"
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
