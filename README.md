@@ -6,12 +6,14 @@
 
 [Quick start](#quick-start) · [Use it in your app](#use-it-in-your-app) · [Benchmark](bench/README.md) · [Limits](#limits)
 
+[![test](https://github.com/pabloprx/bloodborm/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/pabloprx/bloodborm/actions/workflows/test.yml)
+
 </div>
 
 > [!WARNING]
 > **This is an experiment.** Blood is early pre-alpha, and so is this. It needs Blood 0.0.19 and works with SQLite only: **no Postgres**. Make a [backup](#backups) before you migrate data that you need.
 
-Add a field:
+Your tables are structs:
 
 ```rust
 @derive(sql.Table)
@@ -24,30 +26,22 @@ pub struct User {
 }
 ```
 
-Get the migration:
-
-```console
-$ ./demo generate add_age
-Wrote migrations/0002_add_age.sql. Read it, then run migrate.
-
-$ cat migrations/0002_add_age.sql
-ALTER TABLE "users" ADD COLUMN "age" INTEGER;
-```
+<img src="assets/demo.svg" alt="Terminal: generate add_age writes ALTER TABLE users ADD COLUMN age INTEGER, and migrate applies it. After a rename of bio, plan stops and says that the column is in the database but not in the struct." width="760">
 
 - **It never writes `DROP` or `RENAME`.** A change that can lose data stops the plan and tells you what to do.
-- **SQLite decides, not a parser.** It builds your structs in a scratch database and compares what the engine reports.
-- **One small program.** No Node, no config file, no snapshot files. Your structs are compiled into it.
-- **Tested against real SQLite.** During development, about 7,000 random schema changes gave the same result as `sqlite3`.
+- **The database engine reads both sides.** Your structs become a scratch database. bloodbORM compares what the engine reports for each one.
+- **One program.** No Node, no config file, no snapshot files. Your structs are compiled into it.
+- **Tested against real SQLite.** [`fuzz/fuzz.py`](fuzz/fuzz.py) makes random schema changes and compares each result with `sqlite3`. CI runs 3,000 on Linux and macOS for each push. Run it yourself: `python3 fuzz/fuzz.py 10000`.
 
 The name says ORM, but today it does the migrations. Blood's `sql` package runs the queries.
 
 ## Really fast
 
-<img src="assets/check.svg" alt="Time to check 100 tables, median: bloodbORM 16 ms, sqldef 29 ms, Atlas 81 ms, Alembic 519 ms, Prisma 7 727 ms, Drizzle Kit 745 ms" width="760">
+<img src="assets/check.svg" alt="Time to check 100 tables, median: bloodbORM 21 ms, sqldef 34 ms, Atlas 89 ms, Alembic 517 ms, Prisma 7 718 ms, Drizzle Kit 736 ms" width="760">
 
-**45x faster than Drizzle Kit** at checking a schema of 100 tables, and 1.7x faster than sqldef, which is written in Go. Most of the gap to the Node and Python tools is their start time.
+To check a schema of 100 tables, it is **1.7x faster than sqldef**, which is written in Go, and **36x faster than Drizzle Kit** (`push` with no changes). A large part of the gap to the Node and Python tools is their start time.
 
-It does not win everything: at applying 100 tables, sqldef is 3x faster and Atlas is 1.5x faster. [All the numbers and how to run them](bench/README.md).
+It does not win everything: to apply 100 tables, sqldef is 3.3x faster and Atlas is 1.5x faster. [All the numbers, the raw data and how to run it](bench/README.md).
 
 ## Quick start
 
@@ -62,6 +56,8 @@ blood build bloodborm.demo.main -o ./demo
 ./demo migrate              # apply it to app.db
 ./demo check                # exit 0: the database matches
 ```
+
+The benchmark uses `--release`. That build is faster to run and slower to make.
 
 Now add a field to `User` in `demo.blood`, for example `pub age: Option<i64>,`. Build again, then run `generate add_age` and `migrate`. Your rows stay.
 
@@ -168,7 +164,7 @@ Run `blood pkg lock`, then `blood build dbtool.main -o ./app-db`.
 | `plan` | Shows the SQL and the problems | 1 if there are problems |
 | `generate NAME` | Writes the next `NNNN_NAME.sql`. `NAME` can have a-z, 0-9 and `_`. It never overwrites a file | 1 if there are files to apply, problems, or no changes |
 | `migrate` | Applies new files in order, each one in a transaction | 1 if a file fails. The files before it stay applied |
-| `check` | Compares only | 1 if the database is different |
+| `check` | Compares only | 1 if the database is different, or a migration is waiting |
 
 `--db FILE` sets the database (default `app.db`). `--dir FOLDER` sets the migrations folder (default `migrations`). A wrong command line or a bad `NAME` exits with 2. All other errors exit with 1.
 
@@ -190,7 +186,9 @@ All other changes are problems: a removed or renamed column, or a different type
 
 To make such a change, write the SQL yourself in the next file, for example `migrations/0002_rename.sql`, and run `migrate`. Then `check` tells you if the result matches the structs.
 
-`migrate` runs with foreign keys off. So you can copy a table, drop the old one and rename the copy, and `ON DELETE CASCADE` does not delete the rows of other tables. This also means that a `DELETE` in a migration does not cascade. After each file, `migrate` stops with an error if more rows than before point to rows that do not exist. That file is already applied: correct the rows in a new migration.
+`migrate` runs with foreign keys off. So you can copy a table, drop the old one and rename the copy, and `ON DELETE CASCADE` does not delete the rows of other tables. This also means that a `DELETE` in a migration does not cascade. After each file, `migrate` stops with an error if a table has more rows than before that point to a row that does not exist. That file is already applied, and the next `migrate` does not show the error again: correct the rows in a new migration.
+
+When you drop a table, SQLite also drops its indexes and triggers. Make the indexes again in the same file. A migration file cannot have `CREATE TRIGGER`, so make triggers again with the `sqlite3` tool.
 
 Do not rename the old table first. SQLite then changes the foreign keys of other tables to the old name, and they break when you drop it.
 
@@ -204,7 +202,7 @@ If a `STRICT` table has a comment with `)` after its options, `plan` does not se
 
 - SQLite only. No relations, foreign keys or CHECK rules.
 - A `sql_type` or `default_expr` with `COLLATE`, `REFERENCES` or `CHECK` is a problem, because bloodbORM cannot compare it. If you need one of these, write it in a migration by hand. bloodbORM does not report these rules when only the database has them.
-- It ignores tables with no struct, normal indexes, and unique indexes that are partial or have more than one column.
+- It ignores tables with no struct, normal indexes, and unique indexes that are partial or have more than one column. It also does not report triggers, views, `AUTOINCREMENT`, `WITHOUT ROWID` or `STRICT`.
 - The engine is `bsqlite`, which is written in Blood. It does not accept all SQLite SQL. For example, version 0.0.19 refuses `DEFAULT (1+1)`.
 - `bsqlite` 0.0.19 cannot open a database after `ANALYZE` or `PRAGMA optimize`, or with `auto_vacuum`. To correct this, use the `sqlite3` tool: `DROP TABLE sqlite_stat1;`, or `PRAGMA auto_vacuum=0; VACUUM;`.
 - The database cannot be a symlink, a read-only file or a UTF-16 database.
@@ -214,4 +212,4 @@ If a `STRICT` table has a comment with `)` after its options, `plan` does not se
 
 ## License
 
-[MIT](LICENSE). This is a community project. It is not part of Blood and its authors did not review it. The look is a tribute to [blood-lang.org](https://blood-lang.org).
+[MIT](LICENSE). Built with [Claude Code](https://claude.com/claude-code). This is a community project. It is not part of Blood and its authors did not review it. The look is a tribute to [blood-lang.org](https://blood-lang.org).

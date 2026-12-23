@@ -9,48 +9,48 @@ Median time in ms, 40 runs each, 2026-12-23:
 
 | check | 10 tables | 100 tables |
 |---|--:|--:|
-| **bloodbORM** | **4.8** | **16.3** |
-| sqldef 3.11.32 | 5.5 | 28.5 |
-| Atlas community 1.3.1 | 21.2 | 80.5 |
-| Alembic 1.20.1 | 377.2 | 519.4 |
-| Prisma 7.10.1 | 672.5 | 727.4 |
-| Drizzle Kit 0.31.11 | 556.7 | 744.6 |
+| **bloodbORM** | **4.9** | **20.5** |
+| sqldef 3.11.32 | 5.8 | 34.4 |
+| Atlas community 1.3.1 | 22.6 | 89.1 |
+| Alembic 1.20.1 | 353.1 | 517.3 |
+| Prisma 7.10.1 | 678.6 | 718.1 |
+| Drizzle Kit 0.31.11 | 612.8 | 735.6 |
 
 | migrate | 10 tables | 100 tables |
 |---|--:|--:|
-| sqldef 3.11.32 | 9.0 | 29.2 |
-| Atlas community 1.3.1 | 26.4 | 59.1 |
-| **bloodbORM** | **12.0** | **87.0** |
-| `sqlite3` 3.45.1, one transaction per table | 23.9 | 291.6 |
-| Django 6.1.4 | 295.4 | 497.4 |
-| Drizzle Kit 0.31.11 | 529.8 | 578.0 |
-| Alembic 1.20.1 | 399.4 | 975.1 |
-| Prisma 7.10.1 | 783.4 | 1149.3 |
+| sqldef 3.11.32 | 7.5 | 28.7 |
+| Atlas community 1.3.1 | 24.7 | 63.7 |
+| **bloodbORM** | **8.9** | **94.2** |
+| `sqlite3` 3.45.1, one transaction per table | 13.1 | 271.3 |
+| Django 6.1.4 | 248.3 | 465.7 |
+| Drizzle Kit 0.31.11 | 509.1 | 582.5 |
+| Alembic 1.20.1 | 357.9 | 808.0 |
+| Prisma 7.10.1 | 729.9 | 927.0 |
+
+Every time that we measured is in [`results/`](results/). The exact commands are at the top of [`run.sh`](run.sh).
 
 ## Read this before you quote a number
 
 - The machine was a shared cloud VM: 4 vCPU AMD EPYC, 8 GB RAM, Ubuntu 24.04. It has noise. With 10 tables, bloodbORM and sqldef are too close to call.
 - bloodbORM reads its schema from structs that are compiled into the program. The others read a file each time. The release build of the 100-table program took about 3 minutes on this machine, with another build at the same time.
+- bloodbORM compares less than some of the others: it does not look at normal indexes, foreign keys or CHECK rules. This schema has none of them.
+- Drizzle Kit has no command that only compares, so its check is `drizzle-kit push` on a database with no changes.
+- Each tool uses its own SQLite settings. bloodbORM uses WAL mode with `synchronous = NORMAL`, which helps it in `migrate`.
 - This measures migration tools, not queries. bloodbORM does not run your queries: Blood's `sql` package does.
 - Django has no command that compares a live database with the models, so it is not in the first table.
 - Prisma 8 has different commands. It was not measured.
 
 ## Where the time goes
 
-Profile of `migrate` with 100 tables: about 90% is in `run_schema_edit` of `bsqlite`, Blood's SQLite engine. It reads the full schema again after each `CREATE TABLE`, so the time for each table grows with the number of tables.
+Profile of `migrate` with 100 tables (`blood build --release --symbols`, then `perf record -g`): about 90% is in `run_schema_edit` of `bsqlite`, Blood's SQLite engine. It reads the full schema again after each `CREATE TABLE`, so the time for each table grows with the number of tables.
 
 ## Run it
 
-You need Blood 0.0.19, Node, Python, `atlas`, `sqlite3def`, `sqlite3` and [`hyperfine`](https://github.com/sharkdp/hyperfine).
+Linux x86-64 with Blood 0.0.19, Node, Python and `sqlite3`:
 
-1. `python3 bench/setup.py /tmp/s100 100` writes the schema for each tool.
-2. bloodbORM: copy this repository, replace `demo.blood` with `/tmp/s100/blood/demo.blood`, run `blood pkg fetch`, then `blood build bloodborm.demo.main --release -o /tmp/s100/blood/app`.
-3. Install `drizzle-kit`, `drizzle-orm` and `better-sqlite3` in `drizzle/`, and `@prisma/prisma7` and `prisma@7` in `prisma/`. Put `alembic` and `django` in the active Python environment.
-4. Make the first migration with each tool, in its folder:
-   - `blood`: `./app generate init`
-   - `drizzle`: `drizzle-kit generate`
-   - `prisma`: `prisma7 migrate diff --from-empty --to-schema schema.prisma --script > migrations/0001_init/migration.sql`, and `migrations/migration_lock.toml` with `provider = "sqlite"`
-   - `alembic`: `alembic revision --autogenerate -m init`
-   - `django`: `python manage.py makemigrations app`
-   - `atlas`: `atlas migrate diff init --dir file://migrations --to file://../schema.sql --dev-url "sqlite://dev?mode=memory"`
-5. `bench/run.sh /tmp/s100 verify` shows that each command does its job. Without `verify`, it also measures.
+```sh
+bench/install.sh /tmp/bench/s100 100   # installs the tools in /tmp/bench/tools
+PATH=/tmp/bench/tools/bin:/tmp/bench/tools/py/bin:$PATH bench/run.sh /tmp/bench/s100
+```
+
+`run.sh` first shows that each command does its job. Then it measures. With `verify` as the second argument, it does not measure. The versions are pinned, but not for Atlas: its download is always the latest community build.

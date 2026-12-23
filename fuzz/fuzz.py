@@ -40,6 +40,12 @@ def random_column(rng, name):
     return (name, rng.choice(TYPES), rng.random() < .5, rng.random() < .2, rng.choice(DEFAULTS))
 
 
+def change_one(rng, col):
+    """Changes only one property, so a bug in one rule cannot hide behind another difference."""
+    i = rng.randint(1, 4)
+    return col[:i] + (random_column(rng, col[0])[i],) + col[i + 1:]
+
+
 def create(cols):
     """The same format as @derive(sql.Table)."""
     out = ['"id" INTEGER PRIMARY KEY NOT NULL']
@@ -74,7 +80,7 @@ def is_promised(old, want):
 def run_case(rng, app, folder):
     path = folder / "app.db"
     old = [random_column(rng, n) for n in rng.sample(NAMES, rng.randint(0, 4))]
-    want = [c if rng.random() < .93 else random_column(rng, c[0]) for c in old if rng.random() < .95]
+    want = [c if rng.random() < .8 else change_one(rng, c) for c in old if rng.random() < .95]
     used = {c[0] for c in old}
     want += [random_column(rng, n) for n in NAMES if n not in used and rng.random() < .25]
     rng.shuffle(want)
