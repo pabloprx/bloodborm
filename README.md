@@ -37,7 +37,7 @@ ALTER TABLE "users" ADD COLUMN "age" INTEGER;
 - **It never writes `DROP` or `RENAME`.** A change that can lose data stops the plan and tells you what to do.
 - **SQLite decides, not a parser.** It builds your structs in a scratch database and compares what the engine reports.
 - **One small program.** No Node, no config file, no snapshot files. Your structs are compiled into it.
-- **Tested against real SQLite.** Before release, thousands of random schema changes gave the same result as `sqlite3`.
+- **Tested against real SQLite.** During development, about 7,000 random schema changes gave the same result as `sqlite3`.
 
 The name says ORM, but today it does the migrations. Blood's `sql` package runs the queries.
 
