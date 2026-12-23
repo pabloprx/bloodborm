@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/bloodborm.svg" alt="BloodbORM: change the struct, get the migration" width="760">
+<img src="assets/bloodborm.svg" alt="bloodbORM: change the struct, get the migration" width="760">
 
 **Schema migrations for [Blood](https://blood-lang.org), written in Blood. Even the SQLite engine is Blood.**
 
@@ -43,7 +43,7 @@ The name says ORM, but today it does the migrations. Blood's `sql` package runs 
 
 ## Really fast
 
-<img src="assets/check.svg" alt="Time to check 100 tables, median: BloodbORM 16 ms, sqldef 29 ms, Atlas 81 ms, Alembic 519 ms, Prisma 7 727 ms, Drizzle Kit 745 ms" width="760">
+<img src="assets/check.svg" alt="Time to check 100 tables, median: bloodbORM 16 ms, sqldef 29 ms, Atlas 81 ms, Alembic 519 ms, Prisma 7 727 ms, Drizzle Kit 745 ms" width="760">
 
 **45x faster than Drizzle Kit** at checking a schema of 100 tables, and 1.7x faster than sqldef, which is written in Go. Most of the gap to the Node and Python tools is their start time.
 
@@ -67,7 +67,7 @@ Now add a field to `User` in `demo.blood`, for example `pub age: Option<i64>,`. 
 
 ## Use it in your app
 
-BloodbORM is not in a package registry. Clone it next to your app in a workspace. In `bloodborm/package.blood`, remove the `toolchain` line and the `grants` block: they go in `workspace.blood`.
+bloodbORM is not in a package registry. Clone it next to your app in a workspace. In `bloodborm/package.blood`, remove the `toolchain` line and the `grants` block: they go in `workspace.blood`.
 
 `workspace.blood`:
 
@@ -203,7 +203,7 @@ If a `STRICT` table has a comment with `)` after its options, `plan` does not se
 ## Limits
 
 - SQLite only. No relations, foreign keys or CHECK rules.
-- A `sql_type` or `default_expr` with `COLLATE`, `REFERENCES` or `CHECK` is a problem, because BloodbORM cannot compare it. If you need one of these, write it in a migration by hand. BloodbORM does not report these rules when only the database has them.
+- A `sql_type` or `default_expr` with `COLLATE`, `REFERENCES` or `CHECK` is a problem, because bloodbORM cannot compare it. If you need one of these, write it in a migration by hand. bloodbORM does not report these rules when only the database has them.
 - It ignores tables with no struct, normal indexes, and unique indexes that are partial or have more than one column.
 - The engine is `bsqlite`, which is written in Blood. It does not accept all SQLite SQL. For example, version 0.0.19 refuses `DEFAULT (1+1)`.
 - `bsqlite` 0.0.19 cannot open a database after `ANALYZE` or `PRAGMA optimize`, or with `auto_vacuum`. To correct this, use the `sqlite3` tool: `DROP TABLE sqlite_stat1;`, or `PRAGMA auto_vacuum=0; VACUUM;`.
