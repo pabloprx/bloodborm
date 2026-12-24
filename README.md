@@ -11,7 +11,7 @@
 </div>
 
 > [!WARNING]
-> **This is an experiment.** Blood is early pre-alpha, and so is this. It needs Blood 0.0.20 and works with SQLite only: **no Postgres**. Make a [backup](#backups) before you migrate data that you need.
+> **This is an experiment.** Blood is early pre-alpha, and so is this. It needs Blood 0.0.21 and works with SQLite only: **no Postgres**. Make a [backup](#backups) before you migrate data that you need.
 
 Your tables are structs:
 
@@ -59,7 +59,7 @@ blood build bloodborm.demo.main -o ./demo
 
 The benchmark uses `--release`. That build is faster to run and slower to make.
 
-Blood changes fast. If a newer version refuses this project, put `BLOOD_TOOLCHAIN=0.0.20` before the `blood` commands.
+Blood changes fast. If a newer version refuses this project, put `BLOOD_TOOLCHAIN=0.0.21` before the `blood` commands.
 
 Now add a field to `User` in `demo.blood`, for example `pub age: Option<i64>,`. Build again, then run `generate add_age` and `migrate`. Your rows stay.
 
@@ -71,7 +71,7 @@ bloodbORM is not in a package registry. Clone it next to your app in a workspace
 
 ```blood
 Workspace {
-    toolchain: "0.0.20"
+    toolchain: "0.0.21"
     members: ["app", "bloodborm"]
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
@@ -207,8 +207,8 @@ If a `STRICT` table has a comment with `)` after its options, `plan` does not se
 - SQLite only. No relations, foreign keys or CHECK rules.
 - A `sql_type` or `default_expr` with `COLLATE`, `REFERENCES` or `CHECK` is a problem, because bloodbORM cannot compare it. If you need one of these, write it in a migration by hand. bloodbORM does not report these rules when only the database has them.
 - It ignores tables with no struct, normal indexes, and unique indexes that are partial or have more than one column. It also does not report triggers, views, `AUTOINCREMENT`, `WITHOUT ROWID` or `STRICT`.
-- The engine is `bsqlite`, which is written in Blood. It does not accept all SQLite SQL. For example, version 0.0.20 refuses `DEFAULT (1+1)`.
-- `bsqlite` 0.0.20 cannot open a database after `ANALYZE` or `PRAGMA optimize`, or with `auto_vacuum`. To correct this, use the `sqlite3` tool: `DROP TABLE sqlite_stat1;`, or `PRAGMA auto_vacuum=0; VACUUM;`.
+- The engine is `bsqlite`, which is written in Blood. It does not accept all SQLite SQL. For example, version 0.0.21 refuses to write to a database that has an index on an expression.
+- `bsqlite` 0.0.21 cannot write to a database after `ANALYZE` or `PRAGMA optimize`, or with `auto_vacuum`. To correct this, use the `sqlite3` tool: `DROP TABLE sqlite_stat1;`, or `PRAGMA auto_vacuum=0; VACUUM;`.
 - `bsqlite` 0.0.20 can fail with `Error.Internal` when one migration file changes about 1 GB or more. The file is rolled back. For a large table, put the copy in one file, and the `DROP TABLE` and `RENAME` in the next file.
 - The database cannot be a symlink, a read-only file or a UTF-16 database.
 - All commands open an existing database for writing and set it to WAL mode, also `plan` and `check`.
