@@ -325,7 +325,7 @@ test "the command line plans, generates, migrates and checks" {
         assert heard("0001_first.sql is not applied yet")?
         assert cli_in(dir, one<V1>(), "migrate") == 0
         assert heard("Applied 0001_first.sql")?
-        assert std.sys.Fs.read_text(std.path.join(dir, "t.db-wal"))? == ""
+        assert !std.sys.Fs.exists(std.path.join(dir, "t.db-wal"))?
         assert cli_in(dir, one<V1>(), "migrate") == 0
         assert heard("Nothing to apply")?
         assert cli_in(dir, one<V1>(), "check") == 0

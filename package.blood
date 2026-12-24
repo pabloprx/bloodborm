@@ -1,7 +1,7 @@
 Package {
     name: "bloodborm"
     entry: "bloodborm.demo.main"
-    toolchain: "0.0.21"
+    toolchain: "0.0.22"
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
